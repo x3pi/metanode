@@ -226,8 +226,13 @@ func (rh *RequestHandler) HandleGetBlocksRangeRequest(request *pb.GetBlocksRange
 			}
 			if getErr == nil && len(data) > 0 {
 				backupData = data
+			} else if fromBlock == toBlock || blockNum < lastBlockNumber {
+				// CRITICAL FIX: Do NOT abort serving already-committed blocks just because BackupDb
+				// entry is missing (e.g. lost in crash/power cut, or single-block query like POST-GATE-VERIFY).
+				// The raw block bytes, header, and hash are authoritative and bit-perfect.
+				logger.Debug("📦 [BLOCK SYNC] Block #%d has no BackupData in DB. Serving block without backup data.", blockNum)
 			} else {
-				// Backup not ready — broadcastWorker may be lagging.
+				// Backup not ready — broadcastWorker may be lagging for live block stream.
 				// STOP serving here immediately. Requester will retry this range later.
 				// Removing the 10x 50ms sleep polling to prevent cascading delays on large batch syncs.
 				// logger.Warn("📦 [BLOCK SYNC] Block #%d backup NOT ready (broadcastWorker lagging). Stopping at block #%d (served %d blocks)",

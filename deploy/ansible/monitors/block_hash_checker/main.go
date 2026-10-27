@@ -560,7 +560,7 @@ func main() {
 
 	// ===== Watch mode =====
 	if *watchMode {
-		runWatch(client, nodes, *watchInterval, *lagThreshold)
+		runWatch(client, nodes, *watchInterval, *lagThreshold, *fromBlock, *toBlock)
 		return
 	}
 
@@ -1913,8 +1913,37 @@ func writeMismatchCSV(filename string, nodes []nodeInfo, mismatches []mismatch) 
 // ===== Watch mode =====
 
 const mismatchAlertFile = "hash_mismatch_alert.log"
+const checkpointFile = "checkpoint.json"
 
-func runWatch(client *http.Client, nodes []nodeInfo, interval time.Duration, lagThreshold int) {
+type CheckpointData struct {
+	LastVerifiedBlock uint64 `json:"last_verified_block"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+func loadCheckpoint(filePath string) uint64 {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return 0
+	}
+	var cp CheckpointData
+	if err := json.Unmarshal(data, &cp); err != nil {
+		return 0
+	}
+	return cp.LastVerifiedBlock
+}
+
+func saveCheckpoint(filePath string, block uint64) {
+	cp := CheckpointData{
+		LastVerifiedBlock: block,
+		UpdatedAt:         time.Now().Format("2006-01-02 15:04:05"),
+	}
+	data, err := json.MarshalIndent(cp, "", "  ")
+	if err == nil {
+		_ = os.WriteFile(filePath, data, 0644)
+	}
+}
+
+func runWatch(client *http.Client, nodes []nodeInfo, interval time.Duration, lagThreshold int, initialFromBlock, targetToBlock uint64) {
 	fmt.Printf("👁️  WATCH MODE — khoảng thời gian %v\n", interval)
 	fmt.Println("   Nhấn Ctrl+C để dừng")
 	if noStopFlag {
@@ -1937,8 +1966,17 @@ func runWatch(client *http.Client, nodes []nodeInfo, interval time.Duration, lag
 	lastVerifiedBlock := uint64(0)
 	nodeWasDead := make(map[string]bool)
 
+	// Xử lý mốc bắt đầu kiểm tra: ưu tiên --from từ CLI, sau đó đến checkpoint.json
+	if initialFromBlock > 1 {
+		lastVerifiedBlock = initialFromBlock - 1
+		fmt.Printf("📌 [Watch] Khởi động kiểm tra từ Block #%d (theo cờ --from)\n", initialFromBlock)
+	} else if cp := loadCheckpoint(checkpointFile); cp > 0 {
+		lastVerifiedBlock = cp
+		fmt.Printf("📂 [Watch] Đã nạp checkpoint từ %s (đã xác minh đến Block #%d, tiếp tục từ #%d)\n", checkpointFile, cp, cp+1)
+	}
+
 	// Run immediately on start
-	if watchOnce(client, nodes, &totalChecks, &totalMismatches, trackedGhosts, &lastVerifiedBlock, nodeWasDead, lagThreshold) {
+	if watchOnce(client, nodes, &totalChecks, &totalMismatches, trackedGhosts, &lastVerifiedBlock, nodeWasDead, lagThreshold, targetToBlock) {
 		if !noStopFlag {
 			fmt.Printf("\n🛑 DỪNG WATCH MODE: Phát hiện lệch hash! Chi tiết đã ghi vào %s\n", mismatchAlertFile)
 			fmt.Printf("📊 Tổng kết: %d lần check, %d lệch phát hiện\n", totalChecks, totalMismatches)
@@ -1955,7 +1993,11 @@ func runWatch(client *http.Client, nodes []nodeInfo, interval time.Duration, lag
 				fmt.Println("ℹ️ Parent process has exited. Watcher exiting cleanly.")
 				os.Exit(0)
 			}
-			if watchOnce(client, nodes, &totalChecks, &totalMismatches, trackedGhosts, &lastVerifiedBlock, nodeWasDead, lagThreshold) {
+			if targetToBlock > 0 && lastVerifiedBlock >= targetToBlock {
+				fmt.Printf("🏁 [Watch] Đã kiểm tra xong tới block giới hạn #%d (--to=%d). Dừng watch mode.\n", lastVerifiedBlock, targetToBlock)
+				return
+			}
+			if watchOnce(client, nodes, &totalChecks, &totalMismatches, trackedGhosts, &lastVerifiedBlock, nodeWasDead, lagThreshold, targetToBlock) {
 				if !noStopFlag {
 					fmt.Printf("\n🛑 DỪNG WATCH MODE: Phát hiện lệch hash! Chi tiết đã ghi vào %s\n", mismatchAlertFile)
 					fmt.Printf("📊 Tổng kết: %d lần check, %d lệch phát hiện\n", totalChecks, totalMismatches)
@@ -1973,7 +2015,7 @@ func runWatch(client *http.Client, nodes []nodeInfo, interval time.Duration, lag
 }
 
 // watchOnce returns true if mismatch detected (caller should stop)
-func watchOnce(client *http.Client, nodes []nodeInfo, totalChecks, totalMismatches *int, trackedGhosts map[uint64]bool, lastVerifiedBlock *uint64, nodeWasDead map[string]bool, lagThreshold int) bool {
+func watchOnce(client *http.Client, nodes []nodeInfo, totalChecks, totalMismatches *int, trackedGhosts map[uint64]bool, lastVerifiedBlock *uint64, nodeWasDead map[string]bool, lagThreshold int, targetToBlock uint64) bool {
 	*totalChecks++
 	now := time.Now().Format("15:04:05")
 
@@ -2049,6 +2091,13 @@ func watchOnce(client *http.Client, nodes []nodeInfo, totalChecks, totalMismatch
 					fmt.Sprintf("Node %s đang bị tụt lại quá xa so với đỉnh (chênh lệch %d blocks giữa max và min). Chi tiết tất cả nodes: %s", strings.Join(laggingNodes, ", "), diff, strings.Join(heightParts, "  ")))
 			}
 		}
+	}
+
+	if targetToBlock > 0 && maxBlock > targetToBlock {
+		maxBlock = targetToBlock
+	}
+	if targetToBlock > 0 && minBlock > targetToBlock {
+		minBlock = targetToBlock
 	}
 
 	// Count how many nodes are actually responding
@@ -2226,6 +2275,7 @@ func watchOnce(client *http.Client, nodes []nodeInfo, totalChecks, totalMismatch
 		}
 
 		*lastVerifiedBlock = minBlock
+		saveCheckpoint(checkpointFile, minBlock)
 		return false
 	}
 
@@ -2238,7 +2288,10 @@ func watchOnce(client *http.Client, nodes []nodeInfo, totalChecks, totalMismatch
 	fmt.Printf("\n🔍 Phát hiện lệch hash tại block %d. Đang truy vấn lùi bằng Binary Search để tìm block lệch đầu tiên...\n", firstMismatchInBatch)
 
 	realFirstMismatch := firstMismatchInBatch
-	low := uint64(1)
+	low := from
+	if low < 1 {
+		low = 1
+	}
 	high := firstMismatchInBatch - 1
 
 	for low <= high {

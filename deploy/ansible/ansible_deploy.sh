@@ -36,11 +36,16 @@ load_env_file() {
                 val="${val#\"}"
                 val="${val%\'}"
                 val="${val#\'}"
-                export "$key"="$val"
+                if [ -z "${!key:-}" ]; then
+                    export "$key"="$val"
+                fi
             fi
         done < "$env_file"
     fi
 }
+
+load_env_file "${SCRIPT_DIR}/.env"
+load_env_file "${SCRIPT_DIR}/../.env"
 
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-""}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-""}"
@@ -665,7 +670,9 @@ ${ROLES_OUTPUT}
 </pre>"
 
 # Prepare extra vars
-EXTRA_VARS="ansible_action=${ACTION} target_node=${TARGET_NODE} keep_data=${KEEP_DATA} restore_node=${RESTORE_NODE} open_ports=${OPEN_PORTS} ansible_build_fast=${BUILD_FAST} ansible_debug_cpp=${DEBUG_CPP} ansible_use_prebuilt=${USE_PREBUILT} ansible_prebuilt_bin_dir='${PREBUILT_BIN_DIR}' ansible_overwrite=${OVERWRITE}"
+METANODE_ENV="${METANODE_ENV:-production}"
+NODE_ENV="${NODE_ENV:-$METANODE_ENV}"
+EXTRA_VARS="ansible_action=${ACTION} target_node=${TARGET_NODE} keep_data=${KEEP_DATA} restore_node=${RESTORE_NODE} open_ports=${OPEN_PORTS} ansible_build_fast=${BUILD_FAST} ansible_debug_cpp=${DEBUG_CPP} ansible_use_prebuilt=${USE_PREBUILT} ansible_prebuilt_bin_dir='${PREBUILT_BIN_DIR}' ansible_overwrite=${OVERWRITE} metanode_env='${METANODE_ENV}' node_env='${NODE_ENV}'"
 if [ -n "$SNAPSHOT_URL" ]; then
     EXTRA_VARS="${EXTRA_VARS} snapshot_url='${SNAPSHOT_URL}'"
 fi

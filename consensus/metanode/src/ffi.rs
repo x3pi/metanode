@@ -500,7 +500,7 @@ pub extern "C" fn metanode_attest_payload_loss(
 /// Shared by `metanode_attest_payload_loss` and `metanode_attest_payload_loss_for_commit`:
 /// turns one already-awaited `PayloadLossCollectionResult` into the documented 0/1/2/-1 return
 /// code, doing the certificate re-verification + recording + logging either function needs.
-fn apply_collection_result(
+pub(crate) fn apply_collection_result(
     result: consensus_core::payload_loss_attestation::PayloadLossCollectionResult,
     committee: &consensus_config::Committee,
     commit_index: u32,

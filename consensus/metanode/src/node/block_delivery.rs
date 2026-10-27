@@ -232,7 +232,33 @@ impl BlockDeliveryManager {
                             commit_index, msg.global_exec_index, attempt, e
                         );
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    // AUTOMATIC QUORUM-CERTIFIED SKIP ATTESTATION:
+                    // If ordinary peer cache recovery failed and we are halted on lost payloads
+                    // across attempts, automatically collect 2f+1 quorum attestation from peers.
+                    // Strictly preserves Zero-Fork Invariant: only skips if Quorum Certificate is certified.
+                    if attempt >= 2 && !marked_claims.is_empty() {
+                        let collector = crate::ffi::GLOBAL_COORDINATION_HUB
+                            .read()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|hub| hub.get_payload_loss_collector()));
+                        let committee = crate::ffi::GLOBAL_COORDINATION_HUB
+                            .read()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|hub| hub.get_committee_for_payload_loss()));
+                        if let (Some(collector), Some(committee)) = (collector, committee) {
+                            for claim in &marked_claims {
+                                let hex_str = hex::encode(claim.tx_digest.0);
+                                info!(
+                                    "🤖 [AUTO-PAYLOAD-LOSS-SKIP] Triggering quorum attestation for commit {} tx 0x{}...",
+                                    commit_index, hex_str
+                                );
+                                let result = collector(claim.clone(), std::time::Duration::from_secs(5)).await;
+                                crate::ffi::apply_collection_result(result, &committee, commit_index, &hex_str);
+                            }
+                        }
+                    }
+
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
             }
         }

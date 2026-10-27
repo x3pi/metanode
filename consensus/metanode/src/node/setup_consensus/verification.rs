@@ -160,28 +160,23 @@ impl ConsensusNode {
                                     break;
                                 }
                                 
-                                let (local_bn, local_hash) = match bg_client.get_last_block_number().await {
-                                    Ok((bn, _, true, hash, _)) => (bn, hash),
+                                let (local_bn, _) = match bg_client.get_last_block_number().await {
+                                    Ok((bn, _, true, _, _)) => (bn, ()),
                                     _ => continue,
                                 };
                                 
-                                let is_zero = local_hash.iter().all(|&b| b == 0);
-                                if is_zero || local_bn == 0 { continue; }
+                                if local_bn == 0 { continue; }
                                 
                                 match crate::network::peer_rpc::query_peer_epochs_network(&bg_peers).await {
                                     Ok((_epoch, peer_block, peer_addr, _)) => {
                                         if peer_block == 0 { continue; }
                                         let check = std::cmp::min(local_bn, peer_block);
                                         
-                                        let local_check_hash: Vec<u8> = if check == local_bn {
-                                            local_hash.to_vec()
-                                        } else {
-                                            match bg_client.get_blocks_range(check, 1).await {
-                                                Ok(blocks) if !blocks.is_empty() => {
-                                                    blocks[0].block_hash.clone()
-                                                }
-                                                _ => continue,
+                                        let local_check_hash: Vec<u8> = match bg_client.get_blocks_range(check, check).await {
+                                            Ok(blocks) if !blocks.is_empty() => {
+                                                blocks[0].block_hash.clone()
                                             }
+                                            _ => continue,
                                         };
                                         
                                         match crate::network::peer_rpc::fetch_blocks_from_peer(
