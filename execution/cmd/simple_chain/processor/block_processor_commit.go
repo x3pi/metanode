@@ -49,7 +49,6 @@ func (bp *BlockProcessor) commitWorker() {
 	logger.Info("✅ Commit Worker initiated")
 	for job := range bp.commitChannel {
 		if job.Block == nil {
-			logger.Info("🔧 [COMMIT] commitWorker: received FENCE job (commitChannel=%d/%d)", len(bp.commitChannel), cap(bp.commitChannel))
 			lastErr := bp.GetLastCommitErr()
 			if lastErr != nil {
 				logger.Error("🚨 [COMMIT] commitWorker: FENCE aborted due to prior commit error: %v — refusing to update consensus progress", lastErr)
@@ -501,8 +500,8 @@ func (bp *BlockProcessor) commitWorker() {
 		pipeline.GlobalBlockTraceStore.AddGCPause(blockNum, gcPauseUs)
 		trace := pipeline.GlobalBlockTraceStore.UpdateTotalBlockTime(blockNum, totalDuration.Microseconds())
 
-		if txCount > 0 {
-			logger.Info("📊 [BLOCK-TRACE] Block #%d | TXs: %d | WaitGo: %dms | WaitRust: %dms | RustFFI: %dms (FFI: %dms) | EVM: %dms | Roots: %dms | Mem: %dms | DB: %dms | Total: %dms",
+		if txCount > 0 && totalDuration > 100*time.Millisecond {
+			logger.Warn("📊 [BLOCK-TRACE-SLOW] Block #%d | TXs: %d | WaitGo: %dms | WaitRust: %dms | RustFFI: %dms (FFI: %dms) | EVM: %dms | Roots: %dms | Mem: %dms | DB: %dms | Total: %dms",
 				trace.BlockNumber, trace.TxCount,
 				trace.WaitGoUs/1000,
 				trace.WaitRustUs/1000,
@@ -514,8 +513,6 @@ func (bp *BlockProcessor) commitWorker() {
 				trace.SaveDBDurationUs/1000,
 				trace.TotalBlockDurationUs/1000,
 			)
-		} else {
-			logger.Debug("[PERF] COMMIT_WORKER: Block %v critical path: %v, txs: %v", blockNum, totalDuration, txCount)
 		}
 	}
 }

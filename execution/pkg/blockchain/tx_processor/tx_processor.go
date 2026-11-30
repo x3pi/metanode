@@ -138,7 +138,6 @@ func ProcessTransactions(ctx context.Context, chainState *blockchain.ChainState,
 	allTransactions, allReceipts, allExecuteSCResults, mvmIdMap = ProcessTransactionsOptimistic(funcCtx, chainState, groupedGroups, *lastBlockHeader, enableTrace, isCache, blockTime, leaderAddr, skipSignatureVerify)
 	stopWatchdogOpt()
 	execDuration := time.Since(startExec)
-	logger.Info("[PERF] Block Execution (Parallel): %v, txCount: %v, groups: %v", execDuration, len(allTransactions), len(groupedGroups))
 
 	// Get event logs (potentially modified by concurrent processing)
 	eventLogs := chainState.GetSmartContractDB().EventLogs()
@@ -211,17 +210,15 @@ func ProcessTransactions(ctx context.Context, chainState *blockchain.ChainState,
 		return ProcessResult{Error: stakeErr}, fmt.Errorf("IntermediateRoot StakeStateDB failed: %w", stakeErr)
 	}
 
-	// --- PERF SUMMARY for blocks with TXs ---
+	// --- PERF SUMMARY for blocks with TXs (only log when slow; always record Prometheus metric) ---
 	if len(allTransactions) > 0 {
-		logger.Info("[PERF] Block #%d Phase Breakdown (txCount=%d):", blockNum, len(allTransactions))
-		logger.Info("  [PERF]   TX Execution (Parallel): %v", execDuration)
-		logger.Info("  [PERF]   IntermediateRoot (TrieDB): %v", trieDBIRDuration)
-		logger.Info("  [PERF]   IntermediateRoot (AccountDB): %v (Parallel)", accountIRDuration)
 		totalIR := trieDBIRDuration + utils.MaxDuration(accountIRDuration, stakeIRDuration)
-		logger.Info("  [PERF]   TOTAL IR (Wall Clock): %v", totalIR)
+		if execDuration+totalIR > 50*time.Millisecond {
+			logger.Warn("[PERF] Slow Block #%d (txCount=%d): exec=%v trieDB_IR=%v account_IR=%v totalIR=%v",
+				blockNum, len(allTransactions), execDuration, trieDBIRDuration, accountIRDuration, totalIR)
+		}
 		metrics.TrieIRDuration.Observe(totalIR.Seconds())
 	} else {
-		logger.Debug("[PERF] IntermediateRoot (StakeState): %v, block: %v", stakeIRDuration, blockNum)
 		metrics.TrieIRDuration.Observe(stakeIRDuration.Seconds())
 	}
 	// logger.Info("🔍 [FORK-DEBUG] Block #%d: POST-IR stakeRoot=%s", blockNum, stakeRoot.Hex())

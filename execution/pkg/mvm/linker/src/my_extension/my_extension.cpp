@@ -55,13 +55,6 @@ T getJsonValue(const json &j, const std::string &path1,
   }
 }
 
-void printHex(const std::vector<uint8_t> &bytes) {
-  for (uint8_t byte : bytes) {
-    std::cout << std::hex << std::setw(2) << std::setfill('0')
-              << static_cast<int>(byte);
-  }
-  std::cout << std::dec << std::endl;
-}
 mvm::Code convertToCode(Extension_return data) {
   std::vector<uint8_t> vec;
   if (data.data_p != nullptr && data.data_size > 0) {
@@ -663,14 +656,6 @@ vector<uint8_t> encodeStringArray(const vector<string> &docInfo) {
 
   return result;
 }
-// Hoặc phiên bản ngắn gọn hơn:
-void printDocInfo(const std::vector<std::string> &docInfo) {
-  std::cout << "[\n";
-  for (const auto &str : docInfo) {
-    std::cout << "  \"" << str << "\",\n";
-  }
-  std::cout << "]" << std::endl;
-}
 // Helper functions
 std::vector<uint8_t> getInputWithoutOpcode(const mvm::Code &input) {
   std::vector<uint8_t> result;
@@ -679,15 +664,6 @@ std::vector<uint8_t> getInputWithoutOpcode(const mvm::Code &input) {
     result.push_back(input[i]);
   }
   return result;
-}
-
-// Function to format hex for display
-void printHexInput(const mvm::Code &input) {
-  std::cout << "FullDatabase Opcode 2 (hex): 0x";
-  for (uint8_t byte : input) {
-    std::cout << std::hex << std::setw(2) << std::setfill('0') << (int)byte;
-  }
-  std::cout << std::endl;
 }
 
 // Hàm chuyển đổi một string thành std::vector<uint8_t> theo chuẩn ABI

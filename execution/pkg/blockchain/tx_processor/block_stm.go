@@ -89,9 +89,9 @@ func ProcessTransactionsOptimistic(
 		}
 	}
 	hasEvmTx := len(evmGroups) > 0
-
-	logger.Info("🔍 [BLOCK-STM-DEBUG] Block contains %d txs, hasEvmTx=%v (native=%d evm=%d)",
-		totalTxs, hasEvmTx, nativeTxCount, evmTxCount)
+	_ = hasEvmTx
+	_ = nativeTxCount
+	_ = evmTxCount
 
 	// ─── Pre-load accounts (shared across both pipelines) ─────────────────────
 	startPreload := time.Now()

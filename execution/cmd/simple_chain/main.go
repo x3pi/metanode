@@ -412,11 +412,6 @@ func handleExitSignals(app *App, rpcServer *http.Server) {
 		// Log goroutines
 		logger.Info("[SIGNAL] Số lượng goroutines: %d", runtime.NumGoroutine())
 
-		// Log stack trace của tất cả goroutines
-		buf := make([]byte, 1024*1024)
-		n := runtime.Stack(buf, true)
-		logger.Info("[SIGNAL] Stack trace của tất cả goroutines:\n%s", buf[:n])
-
 		// Dừng RPC Server trước tiên
 		if rpcServer != nil {
 			logger.Info("[SIGNAL] Đang dừng RPC Server (Ngừng nhận HTTP/WS requests mới)...")

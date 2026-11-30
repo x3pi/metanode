@@ -36,7 +36,6 @@ hexString32ToBytes(const std::string &hex_input_str);
 extern std::vector<uint8_t> ecrecover(const std::vector<uint8_t> &message_hash,
                                       uint8_t v, const std::vector<uint8_t> &r,
                                       const std::vector<uint8_t> &s);
-extern void printHex(const std::vector<uint8_t> &bytes);
 extern std::vector<uint8_t> getInputWithoutOpcode(const mvm::Code &input);
 
 // Forward declaration for ABI decode/encode (defined in
@@ -112,8 +111,6 @@ mvm::Code MyExtension::Ecrecover(mvm::Code input) {
 
 mvm::Code MyExtension::Sha256(mvm::Code input) {
   try {
-    printHex(input);
-
     // Chuẩn bị bộ đệm cho kết quả hash (32 bytes)
     std::vector<std::byte> hash_result_buffer(mvm::crypto::SHA256_HASH_SIZE);
 
@@ -899,7 +896,6 @@ mvm::Code MyExtension::PublicKeyFromPrivateKey(mvm::Code input) {
         std::vector<uint8_t> y_bytes =
             mvm::uint256_to_vector(public_key.y); // Sẽ có 32 bytes
 
-        printHex(x_bytes);
         // Construct the uncompressed public key string
         // Đặt trước dung lượng cho vector cuối cùng: 1 byte (prefix) + 32 bytes
         // (X) + 32 bytes (Y) = 65 bytes

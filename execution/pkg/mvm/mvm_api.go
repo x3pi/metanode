@@ -112,6 +112,7 @@ func ActiveOffChainExecutions() int {
 type NativeMemoryStats struct {
 	Uordblks        uint64
 	Fordblks        uint64
+	Hblkhd          uint64
 	XapianInstances uint64
 }
 
@@ -121,6 +122,7 @@ func GetNativeMemoryStats() NativeMemoryStats {
 	return NativeMemoryStats{
 		Uordblks:        uint64(s.uordblks),
 		Fordblks:        uint64(s.fordblks),
+		Hblkhd:          uint64(s.hblkhd),
 		XapianInstances: uint64(s.xapian_instances),
 	}
 }

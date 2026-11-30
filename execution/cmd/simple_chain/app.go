@@ -1167,14 +1167,14 @@ func (app *App) Run() error {
 			}
 
 			if memErr == nil {
-				logger.Info("[MEM-DEBUG] goHeap=%dMB heapInuse=%dMB heapUnrel=%dMB sys=%dMB gc=%d goroutines=%d | osRSS=%dMB anon=%dMB file=%dMB fds=%d | cppAlloc=%dMB cppFree=%dMB xapianDB=%d",
+				logger.Info("[MEM-DEBUG] goHeap=%dMB heapInuse=%dMB heapUnrel=%dMB sys=%dMB gc=%d goroutines=%d | osRSS=%dMB anon=%dMB file=%dMB fds=%d | cppAlloc=%dMB cppFree=%dMB cppMmap=%dMB xapianDB=%d",
 					m.Alloc/1024/1024, heapInuseMB, heapIdleUnrelMB, m.Sys/1024/1024, m.NumGC, numGoroutines,
 					memInfo.RssKB/1024, anonMB, memInfo.FileKB/1024, memInfo.FDs,
-					native.Uordblks/1024/1024, native.Fordblks/1024/1024, native.XapianInstances)
+					native.Uordblks/1024/1024, native.Fordblks/1024/1024, native.Hblkhd/1024/1024, native.XapianInstances)
 			} else {
-				logger.Info("[MEM-DEBUG] goHeap=%dMB heapInuse=%dMB heapUnrel=%dMB sys=%dMB gc=%d goroutines=%d | cppAlloc=%dMB cppFree=%dMB xapianDB=%d",
+				logger.Info("[MEM-DEBUG] goHeap=%dMB heapInuse=%dMB heapUnrel=%dMB sys=%dMB gc=%d goroutines=%d | cppAlloc=%dMB cppFree=%dMB cppMmap=%dMB xapianDB=%d",
 					m.Alloc/1024/1024, heapInuseMB, heapIdleUnrelMB, m.Sys/1024/1024, m.NumGC, numGoroutines,
-					native.Uordblks/1024/1024, native.Fordblks/1024/1024, native.XapianInstances)
+					native.Uordblks/1024/1024, native.Fordblks/1024/1024, native.Hblkhd/1024/1024, native.XapianInstances)
 			}
 
 			if numGoroutines > 1000 {

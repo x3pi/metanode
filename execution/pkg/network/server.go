@@ -54,12 +54,12 @@ type handlerErrLogEntry struct {
 
 const handlerErrLogWindow = 60 * time.Second
 
-func (s *SocketServer) logHandlerErrorRateLimited(workerID int, remoteAddr, cmd string, err error) {
+func (s *SocketServer) logIPRateLimitedWarn(remoteAddr, eventKey, msgFmt string, args ...interface{}) {
 	host := remoteAddr
 	if h, _, splitErr := net.SplitHostPort(remoteAddr); splitErr == nil {
 		host = h
 	}
-	key := host + "|" + cmd
+	key := host + "|" + eventKey
 	now := time.Now()
 
 	s.errLogMu.Lock()
@@ -80,14 +80,18 @@ func (s *SocketServer) logHandlerErrorRateLimited(workerID int, remoteAddr, cmd 
 	s.errLogState[key] = handlerErrLogEntry{lastLogged: now, suppressed: 0}
 	s.errLogMu.Unlock()
 
+	msg := fmt.Sprintf(msgFmt, args...)
 	if suppressed > 0 {
-		logger.Warn(
-			"Worker %d: Error from handler while processing request from %s (Command: %s, suppressed=%d in last %v): %v",
-			workerID, remoteAddr, cmd, suppressed, handlerErrLogWindow, err,
-		)
+		logger.Warn("%s (suppressed=%d in last %v)", msg, suppressed, handlerErrLogWindow)
 		return
 	}
-	logger.Warn(
+	logger.Warn("%s", msg)
+}
+
+func (s *SocketServer) logHandlerErrorRateLimited(workerID int, remoteAddr, cmd string, err error) {
+	s.logIPRateLimitedWarn(
+		remoteAddr,
+		cmd,
 		"Worker %d: Error from handler while processing request from %s (Command: %s): %v",
 		workerID, remoteAddr, cmd, err,
 	)
@@ -320,8 +324,9 @@ func (s *SocketServer) HandleConnection(conn network.Connection) error {
 			// Already signaled, nothing to do
 		case <-timer.C:
 			initOnce.Do(func() {
-				logger.Warn("HandleConnection: InitConnection not received within 30s from %s, unblocking gate",
-					conn.RemoteAddrSafe())
+				remote := conn.RemoteAddrSafe()
+				s.logIPRateLimitedWarn(remote, "InitConnectionTimeout",
+					"HandleConnection: InitConnection not received within 30s from %s, unblocking gate", remote)
 				close(initReady)
 			})
 		}

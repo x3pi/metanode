@@ -549,10 +549,6 @@ XapianSearcher::searchABI(const std::vector<uint8_t> &abi_encoded_params) {
   // *** Hàm search gốc không nhận dbname. Cần điều chỉnh nếu logic
   // XapianSearcher ***
   // *** phụ thuộc vào dbname (ví dụ: mở DB khác nhau dựa trên tên) ***
-  std::cout << "Info: Searching on DB (name '" << decoded_args.dbname
-            << "' from ABI not directly used in this search function)"
-            << std::endl;
-
   return this->search(search_queries, search_combine_op, search_default_op,
                       search_prefix_map, search_stemmer_lang, search_stop_words,
                       search_offset, search_limit, search_sort_slot,

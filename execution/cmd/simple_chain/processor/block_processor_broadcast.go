@@ -298,8 +298,10 @@ func (bp *BlockProcessor) BroadCastReceipts(receipts []types.Receipt) {
 
 	// NOTE: All sends are fire-and-forget goroutines — we do NOT wg.Wait() here.
 	// This keeps BroadCastReceipts non-blocking so the block processor can continue immediately.
-	logger.Info("✅ [RECEIPT BROADCAST] BroadCastReceipts: total=%d, processed=%d, skipped=%d, txHash_delivered=%d, to_err=%d",
-		len(receipts), processedCount, skippedCount, txHashDeliveredCount, toErrCount)
+	if toErrCount > 0 {
+		logger.Warn("⚠️  [RECEIPT BROADCAST] BroadCastReceipts: total=%d, processed=%d, skipped=%d, txHash_delivered=%d, to_err=%d",
+			len(receipts), processedCount, skippedCount, txHashDeliveredCount, toErrCount)
+	}
 }
 
 // BroadCastEventLogs broadcasts event logs to subscribers

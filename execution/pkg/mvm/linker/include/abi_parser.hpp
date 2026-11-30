@@ -209,7 +209,6 @@ json parseElement(const uint8_t* bytes, uint32_t* i, json abi) {
 //     cout << "I: " << *i << endl;
     SolidityType t = getType(abi);
     json result = json::object();
-    cout << "t: " << t << endl;
     if (t == SliceTy) {
         result = parseSlice(bytes, i, abi);
     }
@@ -224,12 +223,10 @@ json parseElement(const uint8_t* bytes, uint32_t* i, json abi) {
     }
     if (t == AddressTy) {
         result =  parseAddress(bytes, i, abi);
-        cout << t << "addressssss" << result.dump() << endl;
     }
     if (t == IntTy) {
         result =  parseInt(bytes, i, abi);
     }
-     cout << t << "result" << result.dump() << endl;
     return result;
 }
 

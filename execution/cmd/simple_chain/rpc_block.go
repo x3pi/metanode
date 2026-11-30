@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -730,7 +731,12 @@ func (api *MetaAPI) GetRawTransactionByBlockHashAndIndex(ctx context.Context, bl
 // NOTE: `blockNr` is added merely for API compatibility with standard Ethereum JSON-RPC
 // clients (which pass 2 arguments: txObject and "latest"). The value is currently ignored,
 // and gas estimation always runs against the latest state off-chain.
-func (api *MetaAPI) EstimateGas(ctx context.Context, rawInput json.RawMessage, blockNr *rpc.BlockNumber) (hexutil.Uint64, error) {
+func (api *MetaAPI) EstimateGas(ctx context.Context, rawInput json.RawMessage, blockNr *rpc.BlockNumber) (_ hexutil.Uint64, retErr error) {
+	startTime := time.Now()
+	defer func() {
+		recordHTTPOffChainRPC(true, retErr, time.Since(startTime))
+	}()
+
 	var args TransactionArgs
 	if err := json.Unmarshal(rawInput, &args); err != nil {
 		logger.Warn("Error Unmarshal EstimateGas input: %v", err)
@@ -809,9 +815,7 @@ func (api *MetaAPI) EstimateGas(ctx context.Context, rawInput json.RawMessage, b
 		}
 		return hexutil.Uint64(mt_common.MINIMUM_BASE_FEE), nil
 	}
-	logger.Info("[EstimateGas] Status: %v, Exception: %v", rs.ReceiptStatus(), rs.Exception())
 	if rs.ReceiptStatus() != mt_proto.RECEIPT_STATUS_RETURNED {
-		logger.Info("[EstimateGas] execution reverted or threw")
 		return 0, newRevertError(rs.Return())
 	}
 	// VM path: rs.GasUsed() already includes core.IntrinsicGas, i.e. 25000 per authorization tuple.

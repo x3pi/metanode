@@ -47,6 +47,13 @@ func TestLogHandlerErrorRateLimited_AggregatesPerIPAndCommand(t *testing.T) {
 	s.errLogMu.Lock()
 	assert.Equal(t, 0, s.errLogState[key].suppressed)
 	s.errLogMu.Unlock()
+
+	// Verify InitConnectionTimeout shares the exact same IP rate limiter bucketed by event key.
+	s.logIPRateLimitedWarn("116.109.185.106:59001", "InitConnectionTimeout", "timeout from %s", "116.109.185.106:59001")
+	s.logIPRateLimitedWarn("116.109.185.106:59002", "InitConnectionTimeout", "timeout from %s", "116.109.185.106:59002")
+	s.errLogMu.Lock()
+	assert.Equal(t, 1, s.errLogState["116.109.185.106|InitConnectionTimeout"].suppressed)
+	s.errLogMu.Unlock()
 }
 
 func TestLogHandlerErrorRateLimited_BoundsCardinality(t *testing.T) {

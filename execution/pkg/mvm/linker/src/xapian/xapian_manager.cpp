@@ -41,11 +41,12 @@ size_t XapianManager::getInstanceCount() {
 }
 
 extern "C" struct MvmNativeMemoryStats MVM_GetNativeMemoryStats() {
-  struct MvmNativeMemoryStats st{0, 0, 0};
+  struct MvmNativeMemoryStats st{0, 0, 0, 0};
 #if defined(__GLIBC__)
   struct mallinfo2 mi = mallinfo2();
   st.uordblks = static_cast<unsigned long long>(mi.uordblks);
   st.fordblks = static_cast<unsigned long long>(mi.fordblks);
+  st.hblkhd = static_cast<unsigned long long>(mi.hblkhd);
 #endif
   st.xapian_instances = static_cast<unsigned long long>(XapianManager::getInstanceCount());
   return st;

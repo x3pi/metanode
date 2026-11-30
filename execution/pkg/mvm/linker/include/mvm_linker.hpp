@@ -327,6 +327,7 @@ struct ExportedXapianLogArray {
 struct MvmNativeMemoryStats {
   unsigned long long uordblks;
   unsigned long long fordblks;
+  unsigned long long hblkhd;
   unsigned long long xapian_instances;
 };
 

@@ -108,7 +108,6 @@ extern std::string decimalToHex(int decimal);
 extern std::vector<uint8_t> getInputWithoutOpcode(const mvm::Code &input);
 extern uint64_t hex_to_uint64(const std::string &hex_str);
 extern std::optional<int64_t> hex_to_int64(const std::string &hex_str);
-extern void printDocInfo(const std::vector<std::string> &docInfo);
 
 // Forward declarations for ABI encode/decode (defined in
 // abi_decode.hpp/abi_encode.hpp, already compiled via my_extension.cpp — do NOT
@@ -461,7 +460,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       json uint256Abi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(docInfo);
       auto encodedData = encodeArgument(uint256Abi, hexNumber);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -744,7 +742,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       std::string value = docInfo;
 
       auto encodedData = encodeArgument(uint256Abi, value);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -855,13 +852,11 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
           writerHash = &writerHashValue;
       }
       auto docInfo = manager->get_terms(mvm::to_hex_string_fixed(number, 64), blockNumber, this->txHash, writerHash);
-      printDocInfo(docInfo);
 
       json stringArrayAbi = {{"type", "string[]"}};
       auto encodedData =
           encodeArgument(stringArrayAbi, joinStringArgument(docInfo));
 
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -924,7 +919,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
 
       json stringAbi = {{"type", "string"}};
       auto encodedData = encodeArgument(stringAbi, docInfo);
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -1173,7 +1167,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       json stringAbi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(status);
       auto encodedData = encodeArgument(stringAbi, hexNumber);
-      printHex(encodedData);
       return encodedData;
     }
   } catch (const Xapian::Error &e) {
@@ -1485,7 +1478,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       json uint256Abi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(docInfo);
       auto encodedData = encodeArgument(uint256Abi, hexNumber);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -1764,7 +1756,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       std::string value = docInfo;
 
       auto encodedData = encodeArgument(uint256Abi, value);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -1884,13 +1875,11 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
           writerHash = &writerHashValue;
       }
       auto docInfo = manager->get_terms(mvm::to_hex_string_fixed(number, 64), blockNumber, this->txHash, writerHash);
-      printDocInfo(docInfo);
 
       json stringArrayAbi = {{"type", "string[]"}};
       auto encodedData =
           encodeArgument(stringArrayAbi, joinStringArgument(docInfo));
 
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -1951,7 +1940,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
 
       json stringAbi = {{"type", "string"}};
       auto encodedData = encodeArgument(stringAbi, docInfo);
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -2204,7 +2192,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       json stringAbi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(status);
       auto encodedData = encodeArgument(stringAbi, hexNumber);
-      printHex(encodedData);
       return encodedData;
     }
   } catch (const Xapian::Error &e) {

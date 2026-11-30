@@ -3,7 +3,6 @@ package processor
 import (
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -45,15 +44,9 @@ type TxVirtualExecutor struct {
 	blockProcessingLock *sync.RWMutex
 	virtualEvmMutex     sync.Mutex
 
-	readStatsOnce     sync.Once
-	readStatsDone     chan struct{}
-	readCallCount     atomic.Uint64
-	readEstimateCount atomic.Uint64
-	readTimeoutCount  atomic.Uint64
-	readErrCount      atomic.Uint64
-	readSlowCount     atomic.Uint64
-	readTotalNs       atomic.Uint64
-	readMaxNs         atomic.Uint64
+	readStatsOnce sync.Once
+	readStatsDone chan struct{}
+	rpcStats      mvm.OffChainRPCStats
 }
 
 func NewTxVirtualExecutor(
@@ -176,35 +169,13 @@ func (v *TxVirtualExecutor) ProcessEstimateGas(
 	return nil
 }
 
-func (v *TxVirtualExecutor) recordReadMaxNs(ns uint64) {
-	for {
-		old := v.readMaxNs.Load()
-		if ns <= old || v.readMaxNs.CompareAndSwap(old, ns) {
-			return
-		}
-	}
-}
-
 func (v *TxVirtualExecutor) logReadStatsWindow() {
-	calls := v.readCallCount.Swap(0)
-	estimates := v.readEstimateCount.Swap(0)
-	timeouts := v.readTimeoutCount.Swap(0)
-	errs := v.readErrCount.Swap(0)
-	slow := v.readSlowCount.Swap(0)
-	totalNs := v.readTotalNs.Swap(0)
-	maxNs := v.readMaxNs.Swap(0)
-
-	executed := calls + estimates
-	if executed == 0 && timeouts == 0 && errs == 0 {
+	snap, ok := v.rpcStats.Drain()
+	if !ok {
 		return
 	}
-	var avgDur time.Duration
-	if executed > 0 {
-		avgDur = time.Duration(totalNs / executed)
-	}
-	maxDur := time.Duration(maxNs)
 	logger.Info("[RPC-OFFCHAIN-STATS] window=60s calls=%d estimateGas=%d timeouts=%d errors=%d slow(>200ms)=%d avg=%v max=%v active=%d",
-		calls, estimates, timeouts, errs, slow, avgDur.Round(time.Microsecond), maxDur.Round(time.Microsecond), mvm.ActiveOffChainExecutions())
+		snap.Calls, snap.Estimates, snap.Timeouts, snap.Errors, snap.Slow, snap.Avg, snap.Max, mvm.ActiveOffChainExecutions())
 }
 
 // startReadTxWorkers spawns n goroutines that consume from readTxRequestChan
@@ -258,16 +229,10 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 		}
 		defer func() { <-v.readTxLimiter }()
 	case <-time.After(100 * time.Millisecond):
-		v.readTimeoutCount.Add(1)
+		v.rpcStats.RecordTimeout()
 		logger.Warn("Read TX limiter timeout, system overloaded")
 		v.sendTransactionError(req.conn, common.Hash{}, -1, "system overloaded, please retry", nil, req.msgID)
 		return
-	}
-
-	if req.isEstimateGas {
-		v.readEstimateCount.Add(1)
-	} else {
-		v.readCallCount.Add(1)
 	}
 
 	tx := req.tx
@@ -276,18 +241,18 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 	txHash := tx.Hash()
 
 	startExec := time.Now()
+	var callErr error
+	defer func() {
+		execDuration := time.Since(startExec)
+		if v.rpcStats.Record(req.isEstimateGas, callErr, execDuration, 200*time.Millisecond) {
+			logger.Warn("[PERF] Slow off-chain MVM call: dur=%v isEstimate=%v hash=%s",
+				execDuration.Round(time.Millisecond), req.isEstimateGas, txHash.Hex())
+		}
+	}()
+
 	exRs, err := v.ProcessTransactionOffChain(tx)
-	execDuration := time.Since(startExec)
-	ns := uint64(execDuration.Nanoseconds())
-	v.readTotalNs.Add(ns)
-	v.recordReadMaxNs(ns)
-	if execDuration > 200*time.Millisecond {
-		v.readSlowCount.Add(1)
-		logger.Warn("[PERF] Slow off-chain MVM call: dur=%v isEstimate=%v hash=%s",
-			execDuration.Round(time.Millisecond), req.isEstimateGas, txHash.Hex())
-	}
 	if err != nil {
-		v.readErrCount.Add(1)
+		callErr = err
 		logger.Error("Error executing read/estimate transaction off-chain: %v", err)
 		v.sendTransactionError(req.conn, tx.RHash(), -1, err.Error(), nil, req.msgID)
 		return
@@ -302,7 +267,7 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 
 	if exRs == nil {
 		if !req.isEstimateGas {
-			v.readErrCount.Add(1)
+			callErr = fmt.Errorf(errNotSmartContractCall)
 			logger.Error("ExecuteSCResult is nil for read TX: %s", errNotSmartContractCall)
 			v.sendTransactionError(req.conn, tx.RHash(), -1, errNotSmartContractCall, nil, req.msgID)
 			return
@@ -341,7 +306,7 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 
 	b, err := rcp.Marshal()
 	if err != nil {
-		v.readErrCount.Add(1)
+		callErr = err
 		logger.Error("Error marshalling receipt: %v", err)
 		v.sendTransactionError(req.conn, tx.RHash(), -1, err.Error(), nil, req.msgID)
 		return
