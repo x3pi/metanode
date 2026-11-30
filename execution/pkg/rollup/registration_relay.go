@@ -263,6 +263,7 @@ type RegistrationRelay struct {
 	isProvisional func(common.Address) bool // reads the on-chain Provisional flag
 	isLocked      func(common.Address) bool // reads the on-chain Locked flag
 	lockedHome    func(common.Address) cm.PublicKey
+	isLeader      func() bool // optional Raft leader check: only the leader sends registrations to Parent Chain
 
 	provisionalProposer func(user common.Address, userSig []byte) error
 	lockProposer        func(user common.Address, homeCluster cm.PublicKey) error
@@ -351,6 +352,21 @@ func (r *RegistrationRelay) SetLockedHomeClusterChecker(fn func(common.Address) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.lockedHome = fn
+}
+
+// SetLeaderChecker configures a predicate indicating whether this node is the Raft leader.
+// Only the leader submits registration transactions to the Parent Chain; watchOnly reconciliation still runs on every validator.
+func (r *RegistrationRelay) SetLeaderChecker(fn func() bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.isLeader = fn
+}
+
+func (r *RegistrationRelay) canSendToParent() bool {
+	r.mu.Lock()
+	fn := r.isLeader
+	r.mu.Unlock()
+	return fn == nil || fn()
 }
 
 // SetProvisionalProposer configures the proposer callback to activate accounts provisionally on-chain right away
@@ -782,45 +798,50 @@ func (r *RegistrationRelay) ProcessBatch() {
 		return
 	}
 	r.drainWatch()
-	// 1. queued requests: only the ones present at the START of this tick, at most relayBatchPerTick. A request that
-	// fails is re-queued for the NEXT tick, so one tick is exactly one attempt (no hot retry loop).
-	n := len(r.queue)
-	if n > relayBatchPerTick {
-		n = relayBatchPerTick
-	}
-	var toSend []common.Address
-	for i := 0; i < n; i++ {
-		select {
-		case user := <-r.queue:
-			r.mu.Lock()
-			if e, ok := r.entries[user]; ok {
-				e.queued = false
-			}
-			r.mu.Unlock()
-			shouldSend, netErr := r.prepareRelay(user)
-			if shouldSend {
-				toSend = append(toSend, user)
-			}
-			if netErr {
-				// Parent Chain is unreachable/timing out: leave remaining queued entries in r.queue for the next
-				// tick rather than stalling this tick for N × HTTP timeout.
-				i = n
-			}
-		default:
-			i = n // queue drained by someone else
+	canSend := r.canSendToParent()
+	if canSend {
+		// 1. queued requests: only the ones present at the START of this tick, at most relayBatchPerTick. A request that
+		// fails is re-queued for the NEXT tick, so one tick is exactly one attempt (no hot retry loop).
+		n := len(r.queue)
+		if n > relayBatchPerTick {
+			n = relayBatchPerTick
 		}
+		var toSend []common.Address
+		for i := 0; i < n; i++ {
+			select {
+			case user := <-r.queue:
+				r.mu.Lock()
+				if e, ok := r.entries[user]; ok {
+					e.queued = false
+				}
+				r.mu.Unlock()
+				shouldSend, netErr := r.prepareRelay(user)
+				if shouldSend {
+					toSend = append(toSend, user)
+				}
+				if netErr {
+					// Parent Chain is unreachable/timing out: leave remaining queued entries in r.queue for the next
+					// tick rather than stalling this tick for N × HTTP timeout.
+					i = n
+				}
+			default:
+				i = n // queue drained by someone else
+			}
+		}
+		// Requests the parent does not know yet go out together: one batch tx (one parent nonce) when enabled.
+		r.sendRegistrations(toSend)
 	}
-	// Requests the parent does not know yet go out together: one batch tx (one parent nonce) when enabled.
-	r.sendRegistrations(toSend)
-	// 2. submitted requests still waiting for the parent's answer
+	// 2. submitted requests still waiting for the parent's answer (plus watchOnly reconciliation on all validators)
 	for _, user := range r.submittedUsers(relayBatchPerTick) {
 		if r.verifyOne(user) {
 			break
 		}
 	}
-	// 3. requests that are persisted/tracked but not in the queue (queue was full at restart or on retry, or they did
-	// not fit in memory) are enqueued again, so nothing waits for a user action to be retried.
-	r.requeueStalled()
+	if canSend {
+		// 3. requests that are persisted/tracked but not in the queue (queue was full at restart or on retry, or they did
+		// not fit in memory) are enqueued again, so nothing waits for a user action to be retried.
+		r.requeueStalled()
+	}
 	r.flushAlerts(false)
 }
 

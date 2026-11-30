@@ -814,3 +814,32 @@ func TestQuorumClient_GetReceipt_AllNodesFailReturnsError(t *testing.T) {
 	assert.False(t, found)
 	assert.Nil(t, rcpt)
 }
+
+func TestQuorumClient_ResetNonce_ReReadsCommittedNonce(t *testing.T) {
+	kp := bls.GenerateKeyPair()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/nonce" {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"nonce": uint64(5)})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	qc := NewQuorumClient([]string{srv.URL}, kp.PrivateKey(), kp.PublicKey())
+
+	// Simulate an old leader pipeline that had advanced lastSent past the committed chain nonce.
+	n1, err := qc.getNextNonce()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(5), n1)
+
+	n2, err := qc.getNextNonce()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(6), n2)
+
+	// After ResetNonce() (called when becoming leader again), getNextNonce must re-read 5 from chain.
+	qc.ResetNonce()
+	nAfter, err := qc.getNextNonce()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(5), nAfter)
+}

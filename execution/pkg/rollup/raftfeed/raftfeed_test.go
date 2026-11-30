@@ -45,7 +45,7 @@ func TestEnabled_OnlyForExactRaftMode(t *testing.T) {
 	}
 }
 
-func testBatch(t *testing.T, nonces ...uint64) []byte {
+func testBatch(t testing.TB, nonces ...uint64) []byte {
 	t.Helper()
 	var txs []types.Transaction
 	for _, n := range nonces {

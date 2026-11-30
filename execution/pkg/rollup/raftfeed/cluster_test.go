@@ -33,10 +33,39 @@ type disk struct {
 	received []*pb.ExecutableBlock
 	last     atomic.Uint64
 	hold     bool
+
+	blockMu   sync.Mutex
+	blockedCh chan struct{}
+}
+
+func (d *disk) setSinkBlocked(blocked bool) {
+	d.blockMu.Lock()
+	defer d.blockMu.Unlock()
+	if blocked {
+		if d.blockedCh == nil {
+			d.blockedCh = make(chan struct{})
+		}
+		return
+	}
+	if d.blockedCh != nil {
+		close(d.blockedCh)
+		d.blockedCh = nil
+	}
 }
 
 func (d *disk) run(sink <-chan *pb.ExecutableBlock, stop <-chan struct{}) {
 	for {
+		d.blockMu.Lock()
+		ch := d.blockedCh
+		d.blockMu.Unlock()
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-stop:
+				return
+			}
+			continue
+		}
 		select {
 		case <-stop:
 			return
@@ -80,20 +109,24 @@ type member struct {
 
 type harness struct {
 	mu      sync.Mutex // guards h.m and every member's node pointer against the background load goroutines
-	t       *testing.T
+	t       testing.TB
 	m       []*member
 	secret  []byte
 	mutate  func(*config.RaftConfig)
-	tune    func(*raft.Config)
-	wrap    map[string]func(raft.LogStore) raft.LogStore // per node id
-	join    map[string]bool                              // node ids started with join_existing_chain
-	badMu   sync.Mutex
+	tune        func(*raft.Config)
+	wrap        map[string]func(raft.LogStore) raft.LogStore // per node id
+	join        map[string]bool                              // node ids started with join_existing_chain
+	sinkCap     int
+	regHandlers map[string]RegistrationHandler
+	onBecome    map[string]func()
+	alertSinks  map[string]func(string)
+	badMu       sync.Mutex
 	badHash map[string]bool // node ids whose BlockHash lies
 	fatalMu sync.Mutex
 	fatals  map[string]error
 }
 
-func newHarness(t *testing.T, n int) *harness {
+func newHarness(t testing.TB, n int) *harness {
 	t.Helper()
 	cpus := runtime.NumCPU()
 	if max := runtime.GOMAXPROCS(0); max > 0 && max < cpus {
@@ -164,13 +197,18 @@ func (h *harness) start(m *member) {
 	if ln == nil {
 		ln = listenRetry(h.t, m.fwdAddr)
 	}
-	sink := make(chan *pb.ExecutableBlock, 5000)
+	sinkCap := h.sinkCap
+	if sinkCap <= 0 {
+		sinkCap = 5000
+	}
+	sink := make(chan *pb.ExecutableBlock, sinkCap)
 	m.stopPipe = make(chan struct{})
 	go m.disk.run(sink, m.stopPipe)
 	nd, err := startNode(ClusterConfig{
 		Raft: h.rcfg(m), Sink: sink, Durable: m.disk.last.Load, Secret: h.secret,
 		Transport: tr, ForwardListener: ln, Tune: h.tune, WrapLogStore: h.wrap[m.id], BlockHash: h.blockHashFor(m), ForwardAddrOf: h.fwdOf,
 		StateSource: &diskStateSource{d: m.disk}, StateTransferDir: filepath.Join(m.dir, "state_transfer"),
+		RegistrationHandler: h.regHandlers[m.id], OnBecomeLeader: h.onBecome[m.id], AlertSink: h.alertSinks[m.id],
 		OnFatal: func(e error) { h.fatalMu.Lock(); h.fatals[m.id] = e; h.fatalMu.Unlock() },
 	})
 	if err != nil {
@@ -970,7 +1008,7 @@ func TestClusterConfigValidation(t *testing.T) {
 // listenRetry re-listens on a restarted member's fixed address. The kernel can hand that port to another process's outgoing
 // connection (it lies in the ephemeral range) between the member's stop and its restart, so a bounded retry is needed
 // instead of failing the test on the first "address already in use".
-func listenRetry(t *testing.T, addr string) net.Listener {
+func listenRetry(t testing.TB, addr string) net.Listener {
 	t.Helper()
 	var err error
 	for i := 0; i < 100; i++ {

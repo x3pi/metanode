@@ -2,6 +2,7 @@ package raftfeed
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -270,12 +271,16 @@ func (n *Node) registerAdmin(mux *http.ServeMux) {
 
 // peerStatus fetches another member's status over the internal channel.
 func (n *Node) peerStatus(id raft.ServerID) (Status, error) {
+	return n.peerStatusCtx(context.Background(), id)
+}
+
+func (n *Node) peerStatusCtx(ctx context.Context, id raft.ServerID) (Status, error) {
 	addr, ok := n.forwardAddrFor(id)
 	if !ok {
 		return Status{}, fmt.Errorf("no internal endpoint known for %s", id)
 	}
 	c := &AdminClient{Secret: n.secret, SenderID: n.cfg.NodeID, HTTP: n.client, Now: n.now}
-	return c.Status(addr)
+	return c.StatusCtx(ctx, addr)
 }
 
 // drain stops accepting new batches and waits (bounded) until everything already accepted is committed and applied.

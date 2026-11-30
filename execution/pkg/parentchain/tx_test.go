@@ -496,3 +496,200 @@ func TestTx_SubmitBlockCheckpoints_ExecuteTx(t *testing.T) {
 	assert.Equal(t, uint8(0), rcptUnauth.Status)
 	assert.Equal(t, uint32(229), rcptUnauth.ErrorCode)
 }
+
+// TestExecuteTx_Idempotency_AllClusterMethods verifies that re-sending any cluster-level Parent Chain
+// method (e.g. during a Raft leadership handover window) can never apply its state transition twice.
+func TestExecuteTx_Idempotency_AllClusterMethods(t *testing.T) {
+	setupFundedPair := func(t *testing.T) (Store, cm.PrivateKey, cm.PublicKey, cm.PrivateKey, cm.PublicKey) {
+		t.Helper()
+		store := NewMemoryStore()
+		privA, pubA, _ := setupCluster(t, store, 1)
+		privB, pubB, _ := setupCluster(t, store, 2)
+		hashA := crypto.Keccak256Hash(pubA[:])
+		require.NoError(t, store.SetFloat(hashA, big.NewInt(1000)))
+		require.NoError(t, store.SetFloat(floatTotalSupplyKey, big.NewInt(1000)))
+		return store, privA, pubA, privB, pubB
+	}
+	sender := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	target := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	payload := []byte("p")
+	payloadHash := crypto.Keccak256Hash(payload)
+
+	t.Run("METHOD_TRANSFER_FLOAT", func(t *testing.T) {
+		store, privA, pubA, _, pubB := setupFundedPair(t)
+		hashA := crypto.Keccak256Hash(pubA[:])
+		hashB := crypto.Keccak256Hash(pubB[:])
+
+		digest := ComputeTransferFloatMessage(pubA, pubB, sender, target, big.NewInt(150), big.NewInt(10), payloadHash, 0)
+		cert := bls.Sign(privA, digest)
+		cd := EncodeTransferFloatCallData(pubB, 2, sender, target, big.NewInt(150), big.NewInt(10), 0, cert, false, payload)
+
+		tx1, err := BuildAndSignBLSTx(privA, pubA, ParentChainGatewayAddress, 0, cd)
+		require.NoError(t, err)
+		rcpt1, err := ExecuteTx(store, tx1, 1000)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt1.Status)
+
+		tx2, err := BuildAndSignBLSTx(privA, pubA, ParentChainGatewayAddress, 1, cd)
+		require.NoError(t, err)
+		rcpt2, err := ExecuteTx(store, tx2, 1001)
+		require.Error(t, err)
+		assert.Equal(t, uint8(0), rcpt2.Status)
+
+		balA, _ := store.GetFloat(hashA)
+		balB, _ := store.GetFloat(hashB)
+		assert.Equal(t, big.NewInt(840), balA)
+		assert.Equal(t, big.NewInt(150), balB)
+	})
+
+	t.Run("METHOD_MARK_CLAIMED", func(t *testing.T) {
+		store, privA, pubA, privB, pubB := setupFundedPair(t)
+		tCert := bls.Sign(privA, ComputeTransferFloatMessage(pubA, pubB, sender, target, big.NewInt(200), big.NewInt(0), payloadHash, 0))
+		msgID, err := TransferFloat(store, pubA, pubB, 2, sender, target, big.NewInt(200), big.NewInt(0), payload, 0, tCert, false, 20, 1000)
+		require.NoError(t, err)
+
+		mCert := bls.Sign(privB, ComputeMarkClaimedMessage(msgID, FloatOutcomeCredited))
+		cd := EncodeMarkClaimedCallData(msgID, FloatOutcomeCredited, mCert)
+
+		tx1, err := BuildAndSignBLSTx(privB, pubB, ParentChainGatewayAddress, 0, cd)
+		require.NoError(t, err)
+		rcpt1, err := ExecuteTx(store, tx1, 1001)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt1.Status)
+
+		tx2, err := BuildAndSignBLSTx(privB, pubB, ParentChainGatewayAddress, 1, cd)
+		require.NoError(t, err)
+		rcpt2, err := ExecuteTx(store, tx2, 1002)
+		require.ErrorIs(t, err, ErrFloatAlreadyResolved)
+		assert.Equal(t, uint8(0), rcpt2.Status)
+
+		outcome, err := store.GetClaimed(msgID)
+		require.NoError(t, err)
+		assert.Equal(t, FloatOutcomeCredited, outcome)
+	})
+
+	t.Run("METHOD_RECLAIM_FLOAT", func(t *testing.T) {
+		store, privA, pubA, _, pubB := setupFundedPair(t)
+		hashA := crypto.Keccak256Hash(pubA[:])
+		hashB := crypto.Keccak256Hash(pubB[:])
+
+		tCert := bls.Sign(privA, ComputeTransferFloatMessage(pubA, pubB, sender, target, big.NewInt(150), big.NewInt(0), payloadHash, 0))
+		msgID, err := TransferFloat(store, pubA, pubB, 2, sender, target, big.NewInt(150), big.NewInt(0), payload, 0, tCert, false, 20, 1000)
+		require.NoError(t, err)
+
+		rCert := bls.Sign(privA, ComputeReclaimFloatMessage(msgID, pubA))
+		cd := EncodeReclaimFloatCallData(msgID, rCert)
+
+		tx1, err := BuildAndSignBLSTx(privA, pubA, ParentChainGatewayAddress, 0, cd)
+		require.NoError(t, err)
+		rcpt1, err := ExecuteTx(store, tx1, 100000)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt1.Status)
+
+		tx2, err := BuildAndSignBLSTx(privA, pubA, ParentChainGatewayAddress, 1, cd)
+		require.NoError(t, err)
+		rcpt2, err := ExecuteTx(store, tx2, 100001)
+		require.ErrorIs(t, err, ErrFloatAlreadyResolved)
+		assert.Equal(t, uint8(0), rcpt2.Status)
+
+		balA, _ := store.GetFloat(hashA)
+		balB, _ := store.GetFloat(hashB)
+		assert.Equal(t, big.NewInt(1000), balA)
+		assert.Equal(t, big.NewInt(0), balB)
+	})
+
+	t.Run("METHOD_REGISTER_ACCOUNTS_BATCH", func(t *testing.T) {
+		store := NewMemoryStore()
+		priv, pub, _ := setupCluster(t, store, 1)
+		userKey, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		userAddr := crypto.PubkeyToAddress(userKey.PublicKey)
+		digest := ComputeRegisterAccountMessage(userAddr, pub)
+		userSig, err := crypto.Sign(crypto.Keccak256Hash(digest).Bytes(), userKey)
+		require.NoError(t, err)
+		clusterSig := bls.Sign(priv, digest)
+
+		cd := EncodeRegisterAccountsBatchCallData([]RegisterAccountEntry{{
+			UserAddress:      userAddr,
+			FloatIdentityKey: pub,
+			UserSig:          userSig,
+			ClusterSig:       clusterSig,
+		}})
+
+		tx1, err := BuildAndSignBLSTx(priv, pub, ParentChainGatewayAddress, 0, cd)
+		require.NoError(t, err)
+		rcpt1, err := ExecuteTx(store, tx1, 1000)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt1.Status)
+		assert.Len(t, rcpt1.Events, 2)
+
+		tx2, err := BuildAndSignBLSTx(priv, pub, ParentChainGatewayAddress, 1, cd)
+		require.NoError(t, err)
+		rcpt2, err := ExecuteTx(store, tx2, 1001)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt2.Status)
+		assert.Empty(t, rcpt2.Events, "duplicate batch registration must be skipped without re-emitting")
+
+		owner, found, err := store.GetAccountRegistry(userAddr)
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, pub, owner)
+	})
+
+	t.Run("METHOD_SUBMIT_STATE_ROOT", func(t *testing.T) {
+		store := NewMemoryStore()
+		priv, pub, _ := setupCluster(t, store, 1)
+		clusterHash := crypto.Keccak256Hash(pub[:])
+		root1 := common.HexToHash("0xaaaa")
+		cert1 := bls.Sign(priv, ComputeSubmitStateRootMessage(pub, 7, root1))
+		cd1 := EncodeSubmitStateRootCallData(pub, 7, root1, cert1)
+
+		tx1, err := BuildAndSignBLSTx(priv, pub, ParentChainGatewayAddress, 0, cd1)
+		require.NoError(t, err)
+		rcpt1, err := ExecuteTx(store, tx1, 1000)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt1.Status)
+
+		root2 := common.HexToHash("0xbbbb")
+		cert2 := bls.Sign(priv, ComputeSubmitStateRootMessage(pub, 7, root2))
+		cd2 := EncodeSubmitStateRootCallData(pub, 7, root2, cert2)
+		tx2, err := BuildAndSignBLSTx(priv, pub, ParentChainGatewayAddress, 1, cd2)
+		require.NoError(t, err)
+		rcpt2, err := ExecuteTx(store, tx2, 1001)
+		require.Error(t, err)
+		assert.Equal(t, uint8(0), rcpt2.Status)
+
+		gotRoot, found, err := store.GetStateRoot(clusterHash, 7)
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, root1, gotRoot)
+	})
+
+	t.Run("METHOD_SUBMIT_BLOCK_CHECKPOINTS", func(t *testing.T) {
+		store := NewMemoryStore()
+		priv, pub, _ := setupCluster(t, store, 1)
+		clusterHash := crypto.Keccak256Hash(pub[:])
+		batch := []*pb.BlockCheckpoint{
+			{BlockNumber: 100, BlockHash: common.HexToHash("0x10").Bytes(), StateRoot: common.HexToHash("0x20").Bytes()},
+		}
+		cert := bls.Sign(priv, ComputeBlockCheckpointsMessage(pub, batch))
+		cd := EncodeSubmitBlockCheckpointsCallData(pub, batch, cert)
+
+		tx1, err := BuildAndSignBLSTx(priv, pub, ParentChainGatewayAddress, 0, cd)
+		require.NoError(t, err)
+		rcpt1, err := ExecuteTx(store, tx1, 1000)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt1.Status)
+
+		tx2, err := BuildAndSignBLSTx(priv, pub, ParentChainGatewayAddress, 1, cd)
+		require.NoError(t, err)
+		rcpt2, err := ExecuteTx(store, tx2, 1001)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(1), rcpt2.Status)
+
+		latest, _, _, found, err := store.GetLatestBlockCheckpoint(clusterHash)
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, uint64(100), latest)
+	})
+}

@@ -50,9 +50,12 @@ type fsm struct {
 	appliedIndex uint64
 	delivered    uint64 // last block number handed to the sink
 
-	failed  atomic.Bool
-	skipped atomic.Uint64
-	metrics *Metrics
+	failed          atomic.Bool
+	skipped         atomic.Uint64
+	deliveredAtomic atomic.Uint64
+	applyingSink    atomic.Bool
+	snapActive      atomic.Bool
+	metrics         *Metrics
 
 	// snapshotBlock is the last block number covered by the newest snapshot this replica took or restored: a
 	// replica joining with a DB older than that cannot be served from the leader's compacted log.
@@ -114,10 +117,14 @@ func (f *fsm) Apply(l *raft.Log) interface{} {
 		f.skipped.Add(1)
 	} else {
 		sw = f.metrics.stopwatch()
+		f.applyingSink.Store(true)
 		select {
 		case f.sink <- blk: // bounded queue: blocks here (backpressure into Raft) when the pipeline is behind
+			f.applyingSink.Store(false)
 			f.delivered = blk.BlockNumber
+			f.deliveredAtomic.Store(blk.BlockNumber)
 		case <-f.stop:
+			f.applyingSink.Store(false)
 			return errors.New("raftfeed: stopping")
 		}
 		tSink = sw.lap()
@@ -144,6 +151,8 @@ func (f *fsm) Apply(l *raft.Log) interface{} {
 // waits (on a local counter, not on peers) until the pipeline has committed everything Apply delivered. Apply is
 // blocked meanwhile, so the pipeline can only drain; if it never does, no snapshot is taken and no log is lost.
 func (f *fsm) Snapshot() (raft.FSMSnapshot, error) {
+	f.snapActive.Store(true)
+	defer f.snapActive.Store(false)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.appliedIndex == 0 {

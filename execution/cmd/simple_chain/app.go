@@ -402,14 +402,9 @@ func NewApp(configFilePath string, logLevel int) (*App, error) {
 	rollupStore := rollup.NewDBStore(scAdapter)
 	app.rollupStore = rollupStore
 
-	// Register account on Parent Chain for this Exec Node
+	// Register account on Parent Chain for this Exec Node (only if not yet registered; in Raft mode run once on leader).
 	registerDigest := parentchain.ComputeRegisterAccountMessage(app.keyPair.Address(), app.keyPair.PublicKey())
 	clusterSig := bls.Sign(app.keyPair.PrivateKey(), registerDigest)
-	if app.rollupEnabled {
-		if _, regErr := parentClient.SendRegisterAccount(app.keyPair.Address(), app.keyPair.PublicKey(), nil, clusterSig); regErr != nil {
-			logger.Warn("Failed to register account on parent chain: %v", regErr)
-		}
-	}
 
 	stateDBAdapter := &accountStateDBAdapter{chainState: app.chainState}
 	clusterID := uint64(1) // Default to 1
@@ -421,12 +416,10 @@ func NewApp(configFilePath string, logLevel int) (*App, error) {
 		clusterID = app.config.ChainId.Uint64()
 	}
 
-	// Register this cluster's key as a cluster on the Parent Chain. Whether it takes effect is decided by the
-	// parent genesis (allow-list, or open registration on devnet); a rejection is only logged here.
-	if app.rollupEnabled {
-		if _, regErr := parentClient.SendRegisterCluster(clusterID); regErr != nil {
-			logger.Warn("Failed to submit cluster registration to parent chain: %v", regErr)
-		}
+	registrar := &nodeSelfRegistrar{}
+	raftMode := app.config.ConsensusMode == "raft" && app.config.Raft != nil
+	if app.rollupEnabled && !raftMode {
+		registrar.ensure(parentClient, app.keyPair.Address(), app.keyPair.PublicKey(), clusterSig, clusterID)
 	}
 
 	app.crossNodeHandler = rollup.NewCrossNodeHandler(app.keyPair.PublicKey())
@@ -472,6 +465,24 @@ func NewApp(configFilePath string, logLevel int) (*App, error) {
 	app.regTracker = processor.NewRegistrationTracker()
 	if app.regRelay != nil {
 		app.regRelay.SetOnStatusChanged(app.regTracker.PushResult)
+		if raftMode {
+			app.regRelay.SetLeaderChecker(raftfeed.IsLeader)
+			raftfeed.SetRegistrationHandler(&registrationRelayAdapter{relay: app.regRelay})
+		}
+	}
+	if raftMode {
+		raftfeed.SetAlertSink(func(msg string) {
+			logger.Telegram(msg)
+		})
+		nodeAddr := app.keyPair.Address()
+		nodePub := app.keyPair.PublicKey()
+		rollupOn := app.rollupEnabled
+		raftfeed.SetOnBecomeLeader(func() {
+			parentClient.ResetNonce()
+			if rollupOn {
+				registrar.ensure(parentClient, nodeAddr, nodePub, clusterSig, clusterID)
+			}
+		})
 	}
 
 	// Conservation: the cluster's BLS identity represents all of its accounts, so its float on the Parent Chain must
@@ -1750,4 +1761,78 @@ func (a *raftCheckpointSourceAdapter) LastPrunedBlock() uint64 {
 		return 0
 	}
 	return bc.GetLastPrunedBlockNumber()
+}
+
+type selfRegistrationParent interface {
+	GetAccountRegistry(userAddress e_common.Address) (cm.PublicKey, bool, error)
+	SendRegisterAccount(userAddress e_common.Address, floatIdentityKey cm.PublicKey, userSig []byte, clusterSig cm.Sign) (e_common.Hash, error)
+	SendRegisterCluster(clusterID uint64) (e_common.Hash, error)
+}
+
+type nodeSelfRegistrar struct {
+	mu          sync.Mutex
+	acctDone    bool
+	clusterDone bool
+}
+
+// ensure checks account and cluster registration independently and only marks each done once
+// verified on Parent Chain or submitted without error, so transient Parent outages retry on
+// subsequent leadership transitions and an already-registered account still registers the cluster.
+func (r *nodeSelfRegistrar) ensure(parent selfRegistrationParent, addr e_common.Address, pubKey cm.PublicKey, clusterSig cm.Sign, clusterID uint64) {
+	if parent == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.acctDone {
+		if _, registered, err := parent.GetAccountRegistry(addr); err == nil && registered {
+			r.acctDone = true
+			logger.Info("Node account %s already registered on Parent Chain; skipping account self-registration", addr.Hex())
+		} else {
+			if _, regErr := parent.SendRegisterAccount(addr, pubKey, nil, clusterSig); regErr != nil {
+				logger.Warn("Failed to register account on parent chain: %v", regErr)
+			} else {
+				r.acctDone = true
+			}
+		}
+	}
+
+	if !r.clusterDone {
+		if _, regErr := parent.SendRegisterCluster(clusterID); regErr != nil {
+			logger.Warn("Failed to submit cluster registration to parent chain: %v", regErr)
+		} else {
+			r.clusterDone = true
+		}
+	}
+}
+
+type registrationRelayAdapter struct {
+	relay *rollup.RegistrationRelay
+}
+
+func toRaftRegistrationStatus(res rollup.RegistrationResult) raftfeed.RegistrationStatusResult {
+	out := raftfeed.RegistrationStatusResult{
+		Status: string(res.Status),
+		Reason: res.Reason,
+	}
+	if res.HomeCluster != nil {
+		out.HomeCluster = fmt.Sprintf("0x%x", res.HomeCluster[:])
+	}
+	return out
+}
+
+func (a *registrationRelayAdapter) Submit(addr e_common.Address, userSig []byte) (raftfeed.RegistrationStatusResult, error) {
+	res, err := a.relay.Submit(addr, userSig)
+	if err != nil {
+		if errors.Is(err, rollup.ErrRegistrationBusy) {
+			return raftfeed.RegistrationStatusResult{}, fmt.Errorf("%w: %v", raftfeed.ErrRegistrationBusy, err)
+		}
+		return raftfeed.RegistrationStatusResult{}, err
+	}
+	return toRaftRegistrationStatus(res), nil
+}
+
+func (a *registrationRelayAdapter) Status(addr e_common.Address) raftfeed.RegistrationStatusResult {
+	return toRaftRegistrationStatus(a.relay.Status(addr))
 }

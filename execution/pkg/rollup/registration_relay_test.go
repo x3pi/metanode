@@ -1072,3 +1072,52 @@ func TestRegistrationRelay_GeneralParentRejection_ReportsFailureAndRetries(t *te
 	assert.Contains(t, h.parent.failedReports, txHash, "ReportTxFailure must be called for ALL rejected transactions, not just errCode=103")
 	h.parent.mu.Unlock()
 }
+
+func TestRegistrationRelay_FollowerDoesNotSendToParent_WatchOnlyStillRuns(t *testing.T) {
+	h := newRelayHarness()
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	// 1. Owned request queued on a follower must stay queued and never submit to Parent Chain while !isLeader.
+	user, sig := h.userSig(t)
+	res, err := h.relay.Submit(user, sig)
+	require.NoError(t, err)
+	assert.Equal(t, RegStatusPending, res.Status)
+
+	// 2. Provisional watch-only reconciliation must STILL run on followers so cross-cluster locks reach quorum.
+	watchedUser := common.HexToAddress("0xdeadbeef00000000000000000000000000000001")
+	otherCluster := bls.GenerateKeyPair().PublicKey()
+	h.parent.mu.Lock()
+	h.parent.registry[watchedUser] = otherCluster
+	h.parent.mu.Unlock()
+
+	var lockMu sync.Mutex
+	var lockedUsers []common.Address
+	h.relay.SetLockProposer(func(u common.Address, home cm.PublicKey) error {
+		lockMu.Lock()
+		lockedUsers = append(lockedUsers, u)
+		lockMu.Unlock()
+		return nil
+	})
+	h.relay.EnqueueWatch(watchedUser, common.HexToHash("0xabc1"))
+
+	h.relay.ProcessBatch()
+
+	h.parent.mu.Lock()
+	assert.Empty(t, h.parent.sends, "follower must not send registration txs to Parent Chain")
+	h.parent.mu.Unlock()
+
+	lockMu.Lock()
+	assert.Contains(t, lockedUsers, watchedUser, "watchOnly lock reconciliation must still run on followers")
+	lockMu.Unlock()
+
+	// 3. Once promoted to leader, the next ProcessBatch drains the held queue and submits to Parent Chain.
+	isLeader.Store(true)
+	h.relay.ProcessBatch()
+
+	h.parent.mu.Lock()
+	require.Len(t, h.parent.sends, 1, "promoted leader must send the queued registration")
+	assert.Equal(t, user, h.parent.sends[0].user)
+	h.parent.mu.Unlock()
+}

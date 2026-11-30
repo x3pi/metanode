@@ -518,6 +518,9 @@ func NewServer(app *App) *http.ServeMux {
 				status["consensus_mode"] = "raft"
 				status["is_leader"] = raftfeed.IsLeader()
 				status["role"] = raftfeed.Role()
+				status["ready"] = raftfeed.Ready()
+				status["isolated"] = raftfeed.Isolated()
+				status["failed"] = raftfeed.Failed()
 				if lid := raftfeed.LeaderID(); lid != "" {
 					status["leader_id"] = lid
 				}
@@ -547,6 +550,12 @@ func NewServer(app *App) *http.ServeMux {
 			if keyStatus == "mismatch" {
 				ready = false
 				checks["committee_key_warning"] = sanitizeHealthWarning(warn)
+			}
+			if raftOK, raftState := raftReadinessStatus(raftfeed.Enabled(), raftfeed.GetNode() != nil, raftfeed.Isolated(), raftfeed.Failed()); raftState != "" {
+				checks["raft"] = raftState
+				if !raftOK {
+					ready = false
+				}
 			}
 		}
 
@@ -638,4 +647,20 @@ func pipelineResetHandler(app *App) http.HandlerFunc {
 		app.blockProcessor.ResetPipelineStats()
 		w.Write([]byte(`{"status":"reset"}`))
 	}
+}
+
+// raftReadinessStatus reports whether a Raft replica should remain in the load-balancer pool.
+// Returns unhealthy (503) only on permanent isolation (Tier 2) or fatal failure, never on transient
+// queue backpressure, election, or draining.
+func raftReadinessStatus(enabled, hasNode, isolated, failed bool) (ok bool, state string) {
+	if !enabled || !hasNode {
+		return true, ""
+	}
+	if isolated {
+		return false, "isolated"
+	}
+	if failed {
+		return false, "failed"
+	}
+	return true, "ok"
 }

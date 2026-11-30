@@ -15,6 +15,9 @@ type Metrics struct {
 	ProposalsDequeued atomic.Uint64
 	EntriesApplied    atomic.Uint64
 	TotalTxs          atomic.Uint64
+	AutoStepDownCount atomic.Uint64
+	AutoIsolateCount  atomic.Uint64
+	FollowerStalledSeconds atomic.Uint64
 
 	// Queue depth
 	ProposeQDepthMax atomic.Uint64
@@ -47,8 +50,11 @@ type MetricsSnapshot struct {
 	PiecesCreated      uint64  `json:"pieces_created"`
 	ProposalsEnqueued  uint64  `json:"proposals_enqueued"`
 	ProposalsDequeued  uint64  `json:"proposals_dequeued"`
-	EntriesApplied     uint64  `json:"entries_applied"`
-	TotalTxs           uint64  `json:"total_txs"`
+	EntriesApplied         uint64  `json:"entries_applied"`
+	TotalTxs               uint64  `json:"total_txs"`
+	AutoStepDownCount      uint64  `json:"auto_step_down_count"`
+	AutoIsolateCount       uint64  `json:"auto_isolate_count"`
+	FollowerStalledSeconds uint64  `json:"follower_stalled_seconds"`
 	ProposeQDepthMax   uint64  `json:"propose_q_depth_max"`
 	ProposeQDepthAvg   float64 `json:"propose_q_depth_avg"`
 	AvgProposeQWaitMs  float64 `json:"avg_propose_q_wait_ms"`
@@ -208,8 +214,11 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		PiecesCreated:      m.PiecesCreated.Load(),
 		ProposalsEnqueued:  enq,
 		ProposalsDequeued:  deq,
-		EntriesApplied:     m.EntriesApplied.Load(),
-		TotalTxs:           m.TotalTxs.Load(),
+		EntriesApplied:         m.EntriesApplied.Load(),
+		TotalTxs:               m.TotalTxs.Load(),
+		AutoStepDownCount:      m.AutoStepDownCount.Load(),
+		AutoIsolateCount:       m.AutoIsolateCount.Load(),
+		FollowerStalledSeconds: m.FollowerStalledSeconds.Load(),
 		ProposeQDepthMax:   m.ProposeQDepthMax.Load(),
 		ProposeQDepthAvg:   avgDepth,
 		AvgProposeQWaitMs:  avgQWaitMs,

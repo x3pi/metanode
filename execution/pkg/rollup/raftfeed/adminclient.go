@@ -2,6 +2,7 @@ package raftfeed
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,12 +57,16 @@ func (c *AdminClient) sender() string {
 
 // do sends an authenticated request; the MAC covers the raw query and the body.
 func (c *AdminClient) do(method, addr, path, rawQuery string, body []byte) (int, http.Header, []byte, error) {
+	return c.doCtx(context.Background(), method, addr, path, rawQuery, body)
+}
+
+func (c *AdminClient) doCtx(ctx context.Context, method, addr, path, rawQuery string, body []byte) (int, http.Header, []byte, error) {
 	ts := c.now().UnixMilli()
 	u := "http://" + addr + path
 	if rawQuery != "" {
 		u += "?" + rawQuery
 	}
-	req, err := http.NewRequest(method, u, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -79,7 +84,12 @@ func (c *AdminClient) do(method, addr, path, rawQuery string, body []byte) (int,
 
 // Status fetches a replica's status.
 func (c *AdminClient) Status(addr string) (Status, error) {
-	code, _, b, err := c.do(http.MethodGet, addr, adminStatusPath, "", nil)
+	return c.StatusCtx(context.Background(), addr)
+}
+
+// StatusCtx fetches a replica's status with a caller-supplied context timeout.
+func (c *AdminClient) StatusCtx(ctx context.Context, addr string) (Status, error) {
+	code, _, b, err := c.doCtx(ctx, http.MethodGet, addr, adminStatusPath, "", nil)
 	if err != nil {
 		return Status{}, err
 	}
