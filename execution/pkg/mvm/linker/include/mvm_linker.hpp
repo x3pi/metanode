@@ -324,6 +324,14 @@ struct ExportedXapianLogArray {
   int count;
 };
 
+struct MvmNativeMemoryStats {
+  unsigned long long uordblks;
+  unsigned long long fordblks;
+  unsigned long long xapian_instances;
+};
+
+extern struct MvmNativeMemoryStats MVM_GetNativeMemoryStats();
+
 extern struct ExportedXapianLogArray MVM_exportAllXapianLogs();
 extern void MVM_freeExportedXapianLogs(struct ExportedXapianLogArray array);
 extern void clear_xapian_tx_buffer(unsigned char *b_tx_hash);

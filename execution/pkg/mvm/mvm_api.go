@@ -95,8 +95,34 @@ func DefaultEthCallConcurrency() int {
 func ethCallSem() chan struct{} {
 	ethCallSemaphoreOnce.Do(func() {
 		ethCallSemaphore = make(chan struct{}, DefaultEthCallConcurrency())
+		ethCallSemaphoreReady.Store(true)
 	})
 	return ethCallSemaphore
+}
+
+// ActiveOffChainExecutions returns the number of concurrent off-chain MVM calls currently in flight.
+func ActiveOffChainExecutions() int {
+	if !ethCallSemaphoreReady.Load() {
+		return 0
+	}
+	return len(ethCallSemaphore)
+}
+
+// NativeMemoryStats holds C++ heap allocator and active Xapian DB counts from native code.
+type NativeMemoryStats struct {
+	Uordblks        uint64
+	Fordblks        uint64
+	XapianInstances uint64
+}
+
+// GetNativeMemoryStats queries C++ glibc allocator stats and open Xapian instance count.
+func GetNativeMemoryStats() NativeMemoryStats {
+	s := C.MVM_GetNativeMemoryStats()
+	return NativeMemoryStats{
+		Uordblks:        uint64(s.uordblks),
+		Fordblks:        uint64(s.fordblks),
+		XapianInstances: uint64(s.xapian_instances),
+	}
 }
 
 var (
@@ -106,6 +132,7 @@ var (
 	offChainCounter       uint64
 	ethCallSemaphore      chan struct{}
 	ethCallSemaphoreOnce  sync.Once
+	ethCallSemaphoreReady atomic.Bool
 )
 
 type AccountStateDB interface {
@@ -121,12 +148,10 @@ type SmartContractDB interface {
 
 func ProtectMVMApi(mvmId common.Address) {
 	protectedApiInstances.LoadOrStore(mvmId, struct{}{})
-	logger.Debug("Protected MVMApi instance:", mvmId.Hex())
 }
 
 func UnprotectMVMApi(mvmId common.Address) {
 	protectedApiInstances.Delete(mvmId)
-	logger.Debug("Unprotected MVMApi instance:", mvmId.Hex())
 }
 
 func ClearAllProtectedMVMApi() {
@@ -478,7 +503,6 @@ func RemoveOldApiInstances() {
 		if _, protected := protectedApiInstances.Load(instanceInfo.key); !protected {
 			ClearMVMApi(instanceInfo.key)
 			deletedCount++
-			logger.Debug("Removed old unprotected MVMApi instance:", instanceInfo.key.Hex(), "created at:", instanceInfo.createdAt)
 		}
 	}
 	logger.Info("🧹 [MVM CLEANUP] scan=%v, total=%d, unprotected=%d, removed=%d, remaining_atomic=%d",
@@ -495,7 +519,6 @@ func GetMVMApi(mvmId common.Address) *MVMApi {
 
 func ClearMVMApi(mvmId common.Address) {
 	if _, protected := protectedApiInstances.Load(mvmId); protected {
-		logger.Debug("Skipping deletion of protected MVMApi instance:", mvmId.Hex())
 		return
 	}
 	instance, loaded := apiInstances.LoadAndDelete(mvmId)
@@ -508,27 +531,18 @@ func ClearMVMApi(mvmId common.Address) {
 	}
 	apiInstanceCount.Add(-1)
 
-	mvmApi, ok := instance.(*MVMApi)
-	if !ok || mvmApi == nil {
-		logger.Debug("Removed invalid/nil MVMApi entry from map:", mvmId.Hex())
-		return
-	}
-	logger.Debug("Cleared unprotected MVMApi instance:", mvmId.Hex())
+	_, _ = instance.(*MVMApi)
 }
 
 func ClearAllMVMApi() {
-	logger.Info("Clearing all unprotected MVMApi instances...")
 	apiInstances.Range(func(key, value interface{}) bool {
 		mvmId := key.(common.Address)
 		if _, protected := protectedApiInstances.Load(mvmId); !protected {
 			// logger.Error("ClearMVM: 7", mvmId)
 			ClearMVMApi(mvmId)
-		} else {
-			logger.Debug("Skipping protected MVMApi instance during ClearAll:", mvmId.Hex())
 		}
 		return true
 	})
-	logger.Info("Finished clearing all unprotected instances.")
 }
 
 func (a *MVMApi) GetKey() common.Address {
@@ -1540,7 +1554,6 @@ func globalStateGetCore(fmvmId, fAddress common.Address) (status int32, balance,
 	}
 
 	if isPrecompile {
-		logger.Debug("[GLOBAL_STATE_GET] Precompiled contract detected: %v", fAddress.Hex())
 		b32 := uint256.NewInt(0).Bytes32()
 		bNonce := [32]byte{}
 		big.NewInt(0).FillBytes(bNonce[:])
@@ -1548,15 +1561,12 @@ func globalStateGetCore(fmvmId, fAddress common.Address) (status int32, balance,
 		return 1, b32[:], bNonce[:], code
 	}
 	if mvmApi.extendedMode {
-		if _, loaded := mvmApi.currentRelatedAddresses.LoadOrStore(fAddress, struct{}{}); !loaded {
-			logger.Debug("add RelatedAddresses", fmvmId, fAddress)
-		}
+		mvmApi.currentRelatedAddresses.LoadOrStore(fAddress, struct{}{})
 	}
 
 	accountState, err := mvmApi.accountStateDb.AccountState(fAddress)
 	if err != nil {
 		if errors.Is(err, mvcc.ErrEstimateHit) {
-			logger.Debug("[GLOBAL_STATE_GET] Suspend: ErrEstimateHit for %s", fAddress.Hex())
 			return 3, nil, nil, nil
 		}
 		logger.Error("[GLOBAL_STATE_GET] ❌ AccountState err for %s, err=%v", fAddress.Hex(), err)
@@ -1582,7 +1592,6 @@ func globalStateGetCore(fmvmId, fAddress common.Address) (status int32, balance,
 	if smartContractState := accountState.SmartContractState(); smartContractState != nil {
 		bCode = mvmApi.smartContractDb.Code(fAddress)
 		warnIfCodeUnreadable(mvmApi.smartContractDb, fAddress, smartContractState.CodeHash(), bCode)
-		logger.Debug("[GLOBAL_STATE_GET] Smart contract code loaded for %s, codeLen=%d, codeHash=%s, code=%s", fAddress.Hex(), len(bCode), smartContractState.CodeHash().Hex(), hex.EncodeToString(bCode))
 	}
 
 	return 1, b32Balance[:], bNonce[:], bCode
@@ -1720,12 +1729,9 @@ func getStorageValueCore(fmvmId, fAddress common.Address, bKey []byte) (value []
 
 	// STRICT ACCESS LIST CHECK FOR SLOAD
 	if mvmApi.extendedMode {
-		if _, loaded := mvmApi.currentRelatedAddresses.LoadOrStore(fAddress, struct{}{}); !loaded {
-			logger.Debug("add RelatedAddresses", fmvmId, fAddress)
-		}
+		mvmApi.currentRelatedAddresses.LoadOrStore(fAddress, struct{}{})
 	}
 
-	logger.Debug("GetStorageValue address: ", fAddress, hex.EncodeToString(bKey))
 	bValue, success := mvmApi.smartContractDb.StorageValue(fAddress, bKey)
 
 	retStatus := StorageStatusSuccess

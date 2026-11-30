@@ -1141,26 +1141,42 @@ func (app *App) Run() error {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 
+		var tickCount int
+		var prevAnonMB uint64
 		for range ticker.C {
+			tickCount++
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
 			numGoroutines := runtime.NumGoroutine()
 
-			logger.Info("=== MEMORY & GOROUTINE DEBUG ===")
-			logger.Info("Heap Alloc: %dMB | Sys: %dMB | NumGC: %d | Goroutines: %d",
-				m.Alloc/1024/1024, m.Sys/1024/1024, m.NumGC, numGoroutines)
-
-			// runtime.MemStats chỉ thấy Go heap — không thấy bộ nhớ cấp phát bởi
-			// cgo/C++ (Xapian, MVM interpreter, ...) chạy trong cùng tiến trình.
-			// RSS(OS) thật (đọc trực tiếp từ kernel qua /proc/self/status) là cách
-			// duy nhất phát hiện được leak/phình ở phía cgo/C++ mà Go heap không
-			// thấy — dùng để đối chiếu khi Heap Alloc/Sys ổn định nhưng process
-			// vẫn bị OOM-kill (dấu hiệu leak nằm ngoài Go heap).
-			if rssKB, err := readProcessRSSKB(); err == nil {
-				logger.Info("Process RSS(OS): %dMB (bao gồm cả cgo/C++ heap, VD Xapian)", rssKB/1024)
+			memInfo, memErr := readProcMemBreakdown()
+			anonMB := memInfo.AnonKB / 1024
+			spike := memErr == nil && prevAnonMB > 0 && anonMB >= prevAnonMB+50
+			if tickCount%3 != 0 && numGoroutines <= 1000 && !spike {
+				continue
+			}
+			if memErr == nil {
+				prevAnonMB = anonMB
 			}
 
-			// Log top goroutines
+			native := mvm.GetNativeMemoryStats()
+			heapInuseMB := m.HeapInuse / 1024 / 1024
+			heapIdleUnrelMB := (m.HeapIdle - m.HeapReleased) / 1024 / 1024
+			if m.HeapIdle < m.HeapReleased {
+				heapIdleUnrelMB = 0
+			}
+
+			if memErr == nil {
+				logger.Info("[MEM-DEBUG] goHeap=%dMB heapInuse=%dMB heapUnrel=%dMB sys=%dMB gc=%d goroutines=%d | osRSS=%dMB anon=%dMB file=%dMB fds=%d | cppAlloc=%dMB cppFree=%dMB xapianDB=%d",
+					m.Alloc/1024/1024, heapInuseMB, heapIdleUnrelMB, m.Sys/1024/1024, m.NumGC, numGoroutines,
+					memInfo.RssKB/1024, anonMB, memInfo.FileKB/1024, memInfo.FDs,
+					native.Uordblks/1024/1024, native.Fordblks/1024/1024, native.XapianInstances)
+			} else {
+				logger.Info("[MEM-DEBUG] goHeap=%dMB heapInuse=%dMB heapUnrel=%dMB sys=%dMB gc=%d goroutines=%d | cppAlloc=%dMB cppFree=%dMB xapianDB=%d",
+					m.Alloc/1024/1024, heapInuseMB, heapIdleUnrelMB, m.Sys/1024/1024, m.NumGC, numGoroutines,
+					native.Uordblks/1024/1024, native.Fordblks/1024/1024, native.XapianInstances)
+			}
+
 			if numGoroutines > 1000 {
 				logger.Info("⚠️  ALERT: Goroutine count > 1000! (current: %d)", numGoroutines)
 			}
@@ -1589,6 +1605,68 @@ func (app *App) WasCleanShutdown() bool {
 	return true
 }
 
+type procMemBreakdown struct {
+	RssKB  uint64
+	AnonKB uint64
+	FileKB uint64
+	FDs    int
+}
+
+func parseProcKBField(line string) (uint64, error) {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return 0, fmt.Errorf("unexpected /proc/self/status line format: %q", line)
+	}
+	return strconv.ParseUint(fields[1], 10, 64)
+}
+
+// readProcMemBreakdown reads OS RSS, anonymous RSS, file-backed RSS (KiB), and open FD count.
+func readProcMemBreakdown() (procMemBreakdown, error) {
+	var out procMemBreakdown
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
+
+	var foundRSS bool
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case strings.HasPrefix(line, "VmRSS:"):
+			kb, err := parseProcKBField(line)
+			if err != nil {
+				return out, fmt.Errorf("readProcMemBreakdown: parse VmRSS: %w", err)
+			}
+			out.RssKB = kb
+			foundRSS = true
+		case strings.HasPrefix(line, "RssAnon:"):
+			if kb, err := parseProcKBField(line); err == nil {
+				out.AnonKB = kb
+			}
+		case strings.HasPrefix(line, "RssFile:"):
+			if kb, err := parseProcKBField(line); err == nil {
+				out.FileKB = kb
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return out, err
+	}
+	if !foundRSS {
+		return out, fmt.Errorf("readProcMemBreakdown: VmRSS not found in /proc/self/status")
+	}
+
+	if fdDir, err := os.Open("/proc/self/fd"); err == nil {
+		if names, err := fdDir.Readdirnames(-1); err == nil {
+			out.FDs = len(names)
+		}
+		_ = fdDir.Close()
+	}
+	return out, nil
+}
+
 // readProcessRSSKB đọc dung lượng RSS (Resident Set Size) thật của tiến trình
 // hiện tại từ /proc/self/status — không phải runtime.MemStats (chỉ thấy Go
 // heap, bỏ sót mọi phân bổ bộ nhớ phía cgo/C++ như Xapian/MVM interpreter
@@ -1596,32 +1674,11 @@ func (app *App) WasCleanShutdown() bool {
 // mức bộ nhớ mà kernel/OOM-killer thực sự nhìn thấy.
 // Trả về KB; lỗi nếu không phải Linux hoặc không đọc được /proc/self/status.
 func readProcessRSSKB() (uint64, error) {
-	f, err := os.Open("/proc/self/status")
+	b, err := readProcMemBreakdown()
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "VmRSS:") {
-			continue
-		}
-		fields := strings.Fields(line) // ["VmRSS:", "<kb>", "kB"]
-		if len(fields) < 2 {
-			return 0, fmt.Errorf("readProcessRSSKB: unexpected VmRSS line format: %q", line)
-		}
-		kb, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("readProcessRSSKB: parse VmRSS value: %w", err)
-		}
-		return kb, nil
-	}
-	if err := scanner.Err(); err != nil {
-		return 0, err
-	}
-	return 0, fmt.Errorf("readProcessRSSKB: VmRSS not found in /proc/self/status")
+	return b.RssKB, nil
 }
 
 // verifyParentChainID queries the Parent Chain status and ensures that its chain ID

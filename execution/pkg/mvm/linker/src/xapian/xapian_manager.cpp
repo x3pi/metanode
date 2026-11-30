@@ -35,6 +35,22 @@
 std::unordered_map<std::string, std::shared_ptr<XapianManager>> XapianManager::instances;
 std::shared_mutex XapianManager::instances_mutex;
 
+size_t XapianManager::getInstanceCount() {
+  std::shared_lock<std::shared_mutex> read_lock(instances_mutex);
+  return instances.size();
+}
+
+extern "C" struct MvmNativeMemoryStats MVM_GetNativeMemoryStats() {
+  struct MvmNativeMemoryStats st{0, 0, 0};
+#if defined(__GLIBC__)
+  struct mallinfo2 mi = mallinfo2();
+  st.uordblks = static_cast<unsigned long long>(mi.uordblks);
+  st.fordblks = static_cast<unsigned long long>(mi.fordblks);
+#endif
+  st.xapian_instances = static_cast<unsigned long long>(XapianManager::getInstanceCount());
+  return st;
+}
+
 namespace {
 std::atomic<bool> g_xapian_needs_malloc_trim{false};
 std::mutex g_cleaner_sleep_mu;
@@ -2264,9 +2280,12 @@ std::thread cleaner_thread([] {
     // onlyIfIdle=true để destroyInstance() tự re-kiểm tra idle/refcount một
     // cách atomic ngay trước khi erase, phòng trường hợp có request mới
     // (getInstance/search) xen vào giữa Giai đoạn 1 và Giai đoạn 2.
+    size_t destroyedCount = 0;
     for (const std::string &key : keys_to_erase) {
       // Gọi hàm destroyInstance để xử lý việc đóng DB, dọn dẹp và xóa khỏi map
-      XapianManager::destroyInstance(key, /*onlyIfIdle=*/true);
+      if (XapianManager::destroyInstance(key, /*onlyIfIdle=*/true)) {
+        ++destroyedCount;
+      }
     }
 
     // Giai đoạn 3: compact các instance vẫn đang "sống" (không nằm trong
@@ -2328,11 +2347,17 @@ std::thread cleaner_thread([] {
       }
     }
 
+    int trimmed = 0;
 #if defined(__GLIBC__)
     if (g_xapian_needs_malloc_trim.exchange(false, std::memory_order_acq_rel)) {
-      malloc_trim(0);
+      trimmed = malloc_trim(0);
     }
 #endif
+    if (destroyedCount > 0 || trimmed > 0) {
+      std::cerr << "[XAPIAN-CLEAN] destroyed=" << destroyedCount
+                << " remaining=" << XapianManager::getInstanceCount()
+                << " trimmed=" << trimmed << std::endl;
+    }
   }
 });
 

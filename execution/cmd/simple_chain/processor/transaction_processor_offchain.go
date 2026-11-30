@@ -237,7 +237,6 @@ func (v *TxVirtualExecutor) executeTransactionOffChainWithState(
 			true,
 		)
 	}
-	logger.Info("MVM execution completed for transaction %v", mvmResult)
 	if mvmResult == nil {
 		return nil, fmt.Errorf("mvmResult is nil")
 	}
@@ -424,7 +423,6 @@ func (v *TxVirtualExecutor) ExecuteTransactionOffChain(
 			true,
 		)
 	}
-	logger.Info("MVM execution completed for transaction %v", mvmResult)
 	if mvmResult == nil {
 		return nil, fmt.Errorf("mvmResult is null for transaction %s", executeTransaction.Hash().Hex())
 	}

@@ -195,6 +195,7 @@ public:
   static std::shared_ptr<XapianManager> getInstance(const std::string &db_name,
                                                     const mvm::Address &addr,
                                                     bool isReset);
+  static size_t getInstanceCount();
   static constexpr const char *LOGICAL_ID_GENERATED_PREFIX = "uuid:";
   static std::string generateUuidLogicalId();
   static bool isReservedSystemDocIdTerm(const std::string& term);

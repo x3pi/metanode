@@ -1780,7 +1780,9 @@ func (n *NomtStateTrie) Commit(collectLeaf bool) (e_common.Hash, *node.NodeSet, 
 	}
 	tFinish := time.Since(tFinishStart)
 
-	logger.Info("[NOMT-COMMIT-PERF] dirty=%d | BeginSession=%v | BatchRecordRead=%v | BatchWrite=%v | Finish=%v", dirtyCount, tBegin, tRead, tWrite, tFinish)
+	if tFinish > 10*time.Millisecond {
+		logger.Info("[NOMT-COMMIT-PERF] slow commit: dirty=%d | BeginSession=%v | BatchRecordRead=%v | BatchWrite=%v | Finish=%v", dirtyCount, tBegin, tRead, tWrite, tFinish)
+	}
 
 	// Periodically surface NOMT's own internal diagnostics (page cache hit rate,
 	// avg page/value fetch time, hashtable occupancy) instead of only inferring

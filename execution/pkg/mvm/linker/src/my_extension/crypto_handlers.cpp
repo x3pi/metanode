@@ -216,10 +216,6 @@ mvm::Code MyExtension::Modexp(mvm::Code input) {
   mpz_inits(gmp_base, gmp_exp, gmp_mod, gmp_result, nullptr);
 
   try {
-    // --- Log đầu vào ---
-    std::cerr << "[MODEXP LOG] Function Entry. Input data (" << input.size()
-              << " bytes): " << bytes_to_hex_string(input) << std::endl;
-
     const size_t header_size = 3 * 32;
     if (input.size() < header_size) {
       std::cerr << "[MODEXP LOG][ERROR] Input size " << input.size()
@@ -228,12 +224,9 @@ mvm::Code MyExtension::Modexp(mvm::Code input) {
       return {}; // Input quá ngắn
     }
 
-    // --- Log các size đọc được ---
     uint32_t b_size = read_uint256_as_uint32_be(input, 0);
     uint32_t e_size = read_uint256_as_uint32_be(input, 32);
     uint32_t m_size = read_uint256_as_uint32_be(input, 64);
-    std::cerr << "[MODEXP LOG] Parsed Sizes: Bsize=" << b_size
-              << ", Esize=" << e_size << ", Msize=" << m_size << std::endl;
 
     uint64_t data_size = static_cast<uint64_t>(b_size) + e_size + m_size;
     uint64_t expected_min_size = header_size;
@@ -254,91 +247,35 @@ mvm::Code MyExtension::Modexp(mvm::Code input) {
       return {}; // Kích thước input không đủ
     }
 
-    // --- Log các offset tính toán được ---
     const size_t b_offset = header_size;
     const size_t e_offset = b_offset + b_size;
     const size_t m_offset = e_offset + e_size;
-    std::cerr << "[MODEXP LOG] Calculated Offsets: B=" << b_offset
-              << ", E=" << e_offset << ", M=" << m_offset << std::endl;
-
-    std::cerr << "[MODEXP LOG] GMP variables initialized." << std::endl;
 
     std::vector<uint8_t> mutable_input = input; // Tạo bản sao không const
 
-    // Import và Log Base
     if (b_size > 0) {
       mpz_import(gmp_base, b_size, 1, sizeof(uint8_t), 1, 0,
                  mutable_input.data() + b_offset);
-      char *b_str = mpz_get_str(nullptr, 16, gmp_base); // Lấy chuỗi hex
-      std::cerr << "[MODEXP LOG] Imported Base (B): 0x"
-                << (b_str ? b_str : "null") << std::endl;
-      if (b_str)
-        free(b_str); // Giải phóng bộ nhớ cấp phát bởi mpz_get_str
-    } else {
-      std::cerr << "[MODEXP LOG] Imported Base (B): 0 (size was 0)"
-                << std::endl;
     }
 
-    // Import và Log Exponent
     if (e_size > 0) {
       mpz_import(gmp_exp, e_size, 1, sizeof(uint8_t), 1, 0,
                  mutable_input.data() + e_offset);
-      char *e_str = mpz_get_str(nullptr, 16, gmp_exp);
-      std::cerr << "[MODEXP LOG] Imported Exponent (E): 0x"
-                << (e_str ? e_str : "null") << std::endl;
-      if (e_str)
-        free(e_str);
-    } else {
-      std::cerr << "[MODEXP LOG] Imported Exponent (E): 0 (size was 0)"
-                << std::endl;
     }
 
-    // Import và Log Modulus
     if (m_size > 0) {
       mpz_import(gmp_mod, m_size, 1, sizeof(uint8_t), 1, 0,
                  mutable_input.data() + m_offset);
-      char *m_str = mpz_get_str(nullptr, 16, gmp_mod);
-      std::cerr << "[MODEXP LOG] Imported Modulus (M): 0x"
-                << (m_str ? m_str : "null") << std::endl;
-      if (m_str)
-        free(m_str);
-    } else {
-      std::cerr << "[MODEXP LOG] Imported Modulus (M): 0 (size was 0)"
-                << std::endl;
     }
 
     // Xử lý M = 0
     if (m_size == 0 || mpz_sgn(gmp_mod) == 0) {
-      std::cerr << "[MODEXP LOG] Modulus is zero. Returning empty result."
-                << std::endl;
       mpz_clears(gmp_base, gmp_exp, gmp_mod, gmp_result, nullptr);
       return {};
     }
 
-    // --- Log trước khi tính toán ---
-    char *b_str_pre = mpz_get_str(nullptr, 16, gmp_base);
-    char *e_str_pre = mpz_get_str(nullptr, 16, gmp_exp);
-    char *m_str_pre = mpz_get_str(nullptr, 16, gmp_mod);
-    std::cerr << "[MODEXP LOG] Calling mpz_powm with B=0x"
-              << (b_str_pre ? b_str_pre : "null") << ", E=0x"
-              << (e_str_pre ? e_str_pre : "null") << ", M=0x"
-              << (m_str_pre ? m_str_pre : "null") << std::endl;
-    if (b_str_pre)
-      free(b_str_pre);
-    if (e_str_pre)
-      free(e_str_pre);
-    if (m_str_pre)
-      free(m_str_pre);
-
     // Tính B^E mod M bằng hàm của GMP
     mpz_powm(gmp_result, gmp_base, gmp_exp, gmp_mod);
-
-    // --- Log kết quả tính toán (dạng số nguyên lớn) ---
-    char *res_str = mpz_get_str(nullptr, 16, gmp_result);
-    std::cerr << "[MODEXP LOG] mpz_powm result: 0x"
-              << (res_str ? res_str : "null") << std::endl;
-    if (res_str)
-      free(res_str);
 
     // Export kết quả về dạng byte array, có kích thước bằng m_size
     mvm::Code result_bytes(m_size,
@@ -350,24 +287,12 @@ mvm::Code MyExtension::Modexp(mvm::Code input) {
     size_t export_offset =
         (m_size > result_num_bytes) ? (m_size - result_num_bytes) : 0;
 
-    std::cerr << "[MODEXP LOG] Exporting result. Target size=" << m_size
-              << ", Actual result bytes=" << result_num_bytes
-              << ", Export offset=" << export_offset << std::endl;
-
     mpz_export(result_bytes.data() +
                    export_offset, // Ghi vào vị trí đã tính toán
                &bytes_written, 1, sizeof(uint8_t), 1, 0, gmp_result);
 
-    std::cerr << "[MODEXP LOG] Bytes written by mpz_export: " << bytes_written
-              << std::endl;
-    std::cerr << "[MODEXP LOG] Final result bytes before return ("
-              << result_bytes.size()
-              << " bytes): " << bytes_to_hex_string(result_bytes) << std::endl;
-
     // Dọn dẹp bộ nhớ GMP
     mpz_clears(gmp_base, gmp_exp, gmp_mod, gmp_result, nullptr);
-    std::cerr << "[MODEXP LOG] GMP variables cleared. Function exiting."
-              << std::endl;
 
     return result_bytes;
   } catch (const std::exception &e) {

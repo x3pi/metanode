@@ -43,6 +43,54 @@ type SocketServer struct {
 	maxConnsPerIP          int            // NET-02: max concurrent connections per remote IP
 	ipMu                   sync.Mutex     // NET-02: protects ipConns
 	ipConns                map[string]int // NET-02: active connections per IP
+	errLogMu               sync.Mutex
+	errLogState            map[string]handlerErrLogEntry
+}
+
+type handlerErrLogEntry struct {
+	lastLogged time.Time
+	suppressed int
+}
+
+const handlerErrLogWindow = 60 * time.Second
+
+func (s *SocketServer) logHandlerErrorRateLimited(workerID int, remoteAddr, cmd string, err error) {
+	host := remoteAddr
+	if h, _, splitErr := net.SplitHostPort(remoteAddr); splitErr == nil {
+		host = h
+	}
+	key := host + "|" + cmd
+	now := time.Now()
+
+	s.errLogMu.Lock()
+	if s.errLogState == nil {
+		s.errLogState = make(map[string]handlerErrLogEntry)
+	} else if len(s.errLogState) > 1024 {
+		// Bound cardinality if many distinct IPs flood invalid commands.
+		clear(s.errLogState)
+	}
+	entry := s.errLogState[key]
+	if !entry.lastLogged.IsZero() && now.Sub(entry.lastLogged) < handlerErrLogWindow {
+		entry.suppressed++
+		s.errLogState[key] = entry
+		s.errLogMu.Unlock()
+		return
+	}
+	suppressed := entry.suppressed
+	s.errLogState[key] = handlerErrLogEntry{lastLogged: now, suppressed: 0}
+	s.errLogMu.Unlock()
+
+	if suppressed > 0 {
+		logger.Warn(
+			"Worker %d: Error from handler while processing request from %s (Command: %s, suppressed=%d in last %v): %v",
+			workerID, remoteAddr, cmd, suppressed, handlerErrLogWindow, err,
+		)
+		return
+	}
+	logger.Warn(
+		"Worker %d: Error from handler while processing request from %s (Command: %s): %v",
+		workerID, remoteAddr, cmd, err,
+	)
 }
 
 func NewSocketServer(
@@ -162,8 +210,7 @@ func (s *SocketServer) startWorkerPool() {
 
 						if err := s.handler.HandleRequest(request); err != nil {
 							handlerErr = err
-							logger.Warn(
-								"Worker %d: Error from handler while processing request from %s (Command: %s): %v",
+							s.logHandlerErrorRateLimited(
 								workerID,
 								request.Connection().RemoteAddrSafe(),
 								request.Message().Command(),
@@ -240,7 +287,6 @@ func (s *SocketServer) startInitWorkerPool() {
 //  2. initReady gate ensures all other commands WAIT until InitConnection is queued
 //     This guarantees ProcessInitConnection runs before SendTransaction for the same client
 func (s *SocketServer) HandleConnection(conn network.Connection) error {
-	logger.Info("⚠️  [SERVER DEBUG] HandleConnection started for remote: %v", conn.RemoteAddrSafe())
 	requestChan, errorChan := conn.RequestChan()
 	if requestChan == nil || errorChan == nil {
 		return errors.New("request or error channel is nil")
@@ -605,10 +651,8 @@ func (s *SocketServer) OnConnect(conn network.Connection) {
 	parentConn := s.connectionsManager.ParentConnection()
 	if parentConn != nil {
 		addressForInitMsgBytes = parentConn.Address().Bytes()
-		logger.Info("OnConnect: Using parentConn address: %v", parentConn.Address().Hex())
 	} else {
 		addressForInitMsgBytes = s.keyPair.Address().Bytes()
-		logger.Info("OnConnect: Using BLS keyPair address: %v", s.keyPair.Address())
 	}
 	// }
 	initMsg := &pb.InitConnection{

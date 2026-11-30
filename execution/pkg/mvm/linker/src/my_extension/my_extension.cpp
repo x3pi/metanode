@@ -123,21 +123,17 @@ std::vector<uint8_t> ecrecover(const std::vector<uint8_t> &message_hash,
                                uint8_t v, // Should be 27 or 28 usually
                                const std::vector<uint8_t> &r,
                                const std::vector<uint8_t> &s) {
-  std::cerr << "ecrecover" << std::endl;
-
   // 1. Validation
   if (message_hash.size() != 32) {
     std::cerr << "Error: Message hash must be 32 bytes long." << std::endl;
     return {}; // Return empty vector on failure
   }
-  std::cerr << "ecrecover 1" << std::endl;
 
   if (r.size() != 32) {
     std::cerr << "Error: Signature 'r' component must be 32 bytes long."
               << std::endl;
     return {};
   }
-  std::cerr << "ecrecover 2" << std::endl;
 
   if (s.size() != 32) {
     std::cerr << "Error: Signature 's' component must be 32 bytes long."
@@ -156,7 +152,6 @@ std::vector<uint8_t> ecrecover(const std::vector<uint8_t> &message_hash,
               << std::endl;
     return {};
   }
-  std::cerr << "ecrecover 4" << std::endl;
 
   // Calculate recovery ID (recid). Common Ethereum values for v are 27 and 28.
   // recid is typically 0 or 1 for these. libsecp256k1 expects 0, 1, 2, or 3.
@@ -167,7 +162,6 @@ std::vector<uint8_t> ecrecover(const std::vector<uint8_t> &message_hash,
     secp256k1_context_destroy(ctx);
     return {};
   }
-  std::cerr << "ecrecover 5" << std::endl;
 
   int recid = v - 27; // Adjust based on your specific 'v' standard (e.g., some
                       // might use 0/1 directly)
@@ -189,7 +183,6 @@ std::vector<uint8_t> ecrecover(const std::vector<uint8_t> &message_hash,
     secp256k1_context_destroy(ctx);
     return {}; // Return empty vector on failure
   }
-  std::cerr << "ecrecover 6" << std::endl;
 
   // 3. Recover the public key
   secp256k1_pubkey pubkey;
@@ -235,11 +228,9 @@ std::vector<uint8_t> ecrecover(const std::vector<uint8_t> &message_hash,
   // bytes)
   std::copy(pubkey_hash.begin() + 12, pubkey_hash.end(),
             std::back_inserter(address_bytes));
-  std::cerr << "ecrecover 7" << std::endl;
 
   // 6. Clean up the secp256k1 context
   secp256k1_context_destroy(ctx);
-  std::cerr << "ecrecover 8" << std::endl;
 
   // 7. Return the 20-byte address
   return address_bytes;
