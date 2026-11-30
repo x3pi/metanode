@@ -318,11 +318,15 @@ except Exception:
     node_id = None
 
 vault = None
-vault_candidates = [
+vault_candidates = []
+env_vault_file = os.environ.get("ANSIBLE_VAULT_PASSWORD_FILE", "").strip()
+if env_vault_file:
+    vault_candidates.append(env_vault_file)
+vault_candidates.extend([
     os.path.join(os.path.dirname(os.path.abspath(inv_path)), ".vault_pass"),
     os.path.join(script_dir, "..", ".vault_pass"),
     os.path.expanduser("~/.vault_pass"),
-]
+])
 for vf in vault_candidates:
     if os.path.isfile(vf):
         try:
@@ -348,9 +352,16 @@ def vault_constructor(loader, node):
 
 yaml.SafeLoader.add_constructor("!vault", vault_constructor)
 try:
-    with open(inv_path, "r", encoding="utf-8") as f:
-        d = yaml.safe_load(f.read()) or {}
+    with open(inv_path, "r", encoding="utf-8", errors="replace") as f:
+        raw_inv = f.read()
+    if raw_inv.lstrip().startswith("$ANSIBLE_VAULT"):
+        if not vault:
+            sys.exit(0)
+        raw_inv = vault.decrypt(raw_inv.strip().encode("utf-8")).decode("utf-8")
+    d = yaml.safe_load(raw_inv) or {}
 except Exception:
+    sys.exit(0)
+if not isinstance(d, dict):
     sys.exit(0)
 
 all_blk = d.get("all") or {}
@@ -398,10 +409,12 @@ port = str(matched_vars.get("ansible_port") or 22)
 conn = str(matched_vars.get("ansible_connection") or "").strip().lower()
 k = str(matched_vars.get("ansible_ssh_private_key_file") or "").strip()
 p = matched_vars.get("ansible_ssh_pass", "")
-if "{{ ansible_become_pass }}" in str(p) or not p:
+if "{{" in str(p) or not p:
     p = matched_vars.get("ansible_become_pass", "")
-p = "" if (not p or p == "[VAULT_ENCRYPTED]") else str(p)
-b64p = base64.b64encode(p.encode("utf-8")).decode("ascii")
+p_str = "" if p is None else str(p)
+if not p_str or p_str == "[VAULT_ENCRYPTED]" or "{{" in p_str or "}}" in p_str:
+    p_str = ""
+b64p = base64.b64encode(p_str.encode("utf-8")).decode("ascii")
 print(f"{u}|{port}|{conn}|{k}|{b64p}")
 ' 2>/dev/null || true)
         if [ -n "$inv_auth" ]; then
@@ -747,7 +760,7 @@ if [ "${1:-}" == "health" ]; then
                             if [ "$uptime_secs" -lt 120 ]; then server_rebooted=true; fi
                         else
                             # Thử SSH nhanh 3s kiểm tra máy chủ còn sống không (qua SSH Key)
-                            ssh_uptime=$(ssh_remote -o ConnectTimeout=3 "$ssh_user@$ip" "cat /proc/uptime 2>/dev/null | awk '{print int(\$1)}'" 2>/dev/null || echo "FAILED")
+                            ssh_uptime=$(ssh_remote -o ConnectTimeout=3 "$ssh_user@$ip" "cat /proc/uptime 2>/dev/null | awk '{print int(\$1)}'" </dev/null 2>/dev/null || echo "FAILED")
                             if [ "$ssh_uptime" != "FAILED" ] && [[ "$ssh_uptime" =~ ^[0-9]+$ ]]; then
                                 server_alive=true
                                 uptime_secs=$ssh_uptime
@@ -789,8 +802,8 @@ if [ "${1:-}" == "health" ]; then
                                 journalctl -b -1 -e -n 100 --no-pager > "$reboot_dir/journal_previous_boot.log" 2>/dev/null || true
                                 dmesg -T 2>/dev/null | grep -iE 'oom|panic|killed|segfault|error' | tail -n 50 > "$reboot_dir/dmesg_errors.log" 2>/dev/null || true
                             else
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -b -1 -e -n 100 --no-pager" > "$reboot_dir/journal_previous_boot.log" 2>/dev/null || true
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "dmesg -T | grep -iE 'oom|panic|killed|segfault|error' | tail -n 50" > "$reboot_dir/dmesg_errors.log" 2>/dev/null || true
+                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -b -1 -e -n 100 --no-pager" </dev/null > "$reboot_dir/journal_previous_boot.log" 2>/dev/null || true
+                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "dmesg -T | grep -iE 'oom|panic|killed|segfault|error' | tail -n 50" </dev/null > "$reboot_dir/dmesg_errors.log" 2>/dev/null || true
                             fi
 
                             # Xóa bớt backup cũ
@@ -831,17 +844,22 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
 
                             if [ -n "$svc_unit" ]; then
                                 if [ "$is_local" == "true" ]; then
-                                    exec_status=$(systemctl is-active "$svc_unit" 2>/dev/null || echo "unknown")
+                                    exec_status=$(systemctl is-active "$svc_unit" 2>/dev/null || true)
                                 else
-                                    exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active '$svc_unit' 2>/dev/null || echo 'unknown'" </dev/null)
+                                    exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active '$svc_unit' 2>/dev/null || true" </dev/null)
                                 fi
+                                exec_status="${exec_status:-unknown}"
                                 cons_status="N/A (single unit)"
                             elif [ "$is_local" == "true" ]; then
-                                exec_status=$(systemctl is-active "metanode-execution-$node_id" 2>/dev/null || echo "unknown")
-                                cons_status=$(systemctl is-active "metanode-consensus-$node_id" 2>/dev/null || echo "unknown")
+                                exec_status=$(systemctl is-active "metanode-execution-$node_id" 2>/dev/null || true)
+                                cons_status=$(systemctl is-active "metanode-consensus-$node_id" 2>/dev/null || true)
+                                exec_status="${exec_status:-unknown}"
+                                cons_status="${cons_status:-unknown}"
                             else
-                                exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-execution-$node_id 2>/dev/null || echo 'unknown'" </dev/null)
-                                cons_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-consensus-$node_id 2>/dev/null || echo 'unknown'" </dev/null)
+                                exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-execution-$node_id 2>/dev/null || true" </dev/null)
+                                cons_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-consensus-$node_id 2>/dev/null || true" </dev/null)
+                                exec_status="${exec_status:-unknown}"
+                                cons_status="${cons_status:-unknown}"
                             fi
 
                             if [ "$exec_status" == "inactive" ] || [ "$exec_status" == "deactivating" ]; then
@@ -857,8 +875,12 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
 
                             if [ "$is_local" == "true" ]; then
                                 # Kéo nhật ký journalctl mới nhất
-                                journalctl -u "metanode-execution-$node_id" -n 500 --no-pager > "$crash_dir/journal_execution.log" 2>/dev/null || true
-                                journalctl -u "metanode-consensus-$node_id" -n 500 --no-pager > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                if [ -n "$svc_unit" ]; then
+                                    journalctl -u "$svc_unit" -n 500 --no-pager > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                else
+                                    journalctl -u "metanode-execution-$node_id" -n 500 --no-pager > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                    journalctl -u "metanode-consensus-$node_id" -n 500 --no-pager > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                fi
                                 
                                 # Kéo panic dump nếu có
                                 cp /opt/metanode/node-$node_id/logs/execution/panic.log "$crash_dir/" 2>/dev/null || true
@@ -880,27 +902,31 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
                                 cp /opt/metanode/node-$node_id/logs/consensus/*.log "$crash_dir/consensus/" 2>/dev/null || true
                             else
                                 # Kéo nhật ký journalctl mới nhất
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-execution-$node_id -n 500 --no-pager" > "$crash_dir/journal_execution.log" 2>/dev/null || true
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-consensus-$node_id -n 500 --no-pager" > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                if [ -n "$svc_unit" ]; then
+                                    ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u '$svc_unit' -n 500 --no-pager" </dev/null > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                else
+                                    ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-execution-$node_id -n 500 --no-pager" </dev/null > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                    ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-consensus-$node_id -n 500 --no-pager" </dev/null > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                fi
                                 
                                 # Kéo panic dump nếu có
-                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/panic.log" "$crash_dir/" 2>/dev/null || true
+                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/panic.log" "$crash_dir/" </dev/null 2>/dev/null || true
                                 
                                 # Kéo thư mục log execution ngày mới nhất
                                 mkdir -p "$crash_dir/execution"
-                                latest_exec_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/execution/20* 2>/dev/null | head -n 1" 2>/dev/null || true)
+                                latest_exec_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/execution/20* 2>/dev/null | head -n 1" </dev/null 2>/dev/null || true)
                                 if [ -n "$latest_exec_date_dir" ]; then
-                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_exec_date_dir" "$crash_dir/execution/" 2>/dev/null || true
+                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_exec_date_dir" "$crash_dir/execution/" </dev/null 2>/dev/null || true
                                 fi
-                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/*.log" "$crash_dir/execution/" 2>/dev/null || true
+                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/*.log" "$crash_dir/execution/" </dev/null 2>/dev/null || true
                                 
                                 # Kéo thư mục log consensus ngày mới nhất
                                 mkdir -p "$crash_dir/consensus"
-                                latest_cons_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/consensus/20* 2>/dev/null | head -n 1" 2>/dev/null || true)
+                                latest_cons_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/consensus/20* 2>/dev/null | head -n 1" </dev/null 2>/dev/null || true)
                                 if [ -n "$latest_cons_date_dir" ]; then
-                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_cons_date_dir" "$crash_dir/consensus/" 2>/dev/null || true
+                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_cons_date_dir" "$crash_dir/consensus/" </dev/null 2>/dev/null || true
                                 fi
-                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/consensus/*.log" "$crash_dir/consensus/" 2>/dev/null || true
+                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/consensus/*.log" "$crash_dir/consensus/" </dev/null 2>/dev/null || true
                             fi
 
                             # Xóa bớt các thư mục backup cũ, chỉ giữ lại 5 bản mới nhất
@@ -1336,9 +1362,28 @@ if [ -n "$svc_unit" ] && command -v systemctl >/dev/null 2>&1; then
         mem_cur_bytes="$mem_cur"
     fi
 
-    # Real non-reclaimable cgroup RAM = anon + kernel + slab (excludes reclaimable page cache "file")
+    # Real non-reclaimable cgroup RAM: anon + shmem + kernel - slab_reclaimable (kernel already includes slab on cgroup v2 >= 5.18)
     if [ -n "$cg_path" ] && [ -f "/sys/fs/cgroup${cg_path}/memory.stat" ]; then
-        stat_real=$(awk '\''/^(anon|kernel|slab) /{sum += $2} END{printf "%.0f", sum+0}'\'' "/sys/fs/cgroup${cg_path}/memory.stat" 2>/dev/null || echo "0")
+        stat_real=$(awk '\''
+            $1 == "anon" { anon = $2 }
+            $1 == "shmem" { shmem = $2 }
+            $1 == "kernel" { has_k = 1; kernel = $2 }
+            $1 == "kernel_stack" { kstack = $2 }
+            $1 == "pagetables" { pt = $2 }
+            $1 == "percpu" { percpu = $2 }
+            $1 == "sock" { sock = $2 }
+            $1 == "slab_reclaimable" { slab_r = $2 }
+            $1 == "slab_unreclaimable" { slab_u = $2 }
+            END {
+                if (has_k) {
+                    r = anon + shmem + kernel - slab_r
+                } else {
+                    r = anon + shmem + kstack + pt + percpu + sock + slab_u
+                }
+                if (r < 0) r = 0
+                printf "%.0f", r
+            }
+        '\'' "/sys/fs/cgroup${cg_path}/memory.stat" 2>/dev/null || echo "0")
         if [[ "$stat_real" =~ ^[0-9]+$ ]] && [ "$stat_real" -gt 0 ]; then
             mem_real_bytes="$stat_real"
             cg_source="cgroup_real"
