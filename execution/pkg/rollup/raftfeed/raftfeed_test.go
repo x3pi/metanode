@@ -197,12 +197,22 @@ func TestFeeder_SameInputsGiveIdenticalBlocks(t *testing.T) {
 
 // The submit queue is bounded: with a stalled consumer Submit must start returning false (never grow, never drop).
 func TestFeeder_SubmitIsBoundedAndBackpressures(t *testing.T) {
-	startFeeder(t, 1, nil) // sink holds 1 block and nobody reads it
-	accepted := 0
+	f, sink := startFeeder(t, 1, nil) // sink holds 1 block and nobody reads it
+	// Park the feeder first: one block in the sink and a second one held while it waits for the sink. Otherwise,
+	// on a slow runner, the queue can fill before the feeder takes anything and it frees slots after the loop.
+	for i := 0; i < 2; i++ {
+		if !Submit(testBatch(t, uint64(i+1))) {
+			t.Fatal("Submit rejected a batch into an empty queue")
+		}
+	}
+	waitFor(t, "feeder to block on the full sink", 5*time.Second, func() bool {
+		return len(sink) == 1 && len(f.queue) == 0
+	})
+	accepted := 2
 	loopDone := make(chan struct{})
 	go func() { // a blocking Submit must fail this test fast instead of hanging it
 		defer close(loopDone)
-		for i := 0; i < SubmitQueueCap+50; i++ {
+		for i := 2; i < SubmitQueueCap+50; i++ {
 			if Submit(testBatch(t, uint64(i+1))) {
 				accepted++
 			}
