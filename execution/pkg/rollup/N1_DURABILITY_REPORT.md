@@ -3,7 +3,7 @@
 > **Ngày lập:** 2026-09-26  
 > **Phiên bản:** 1.0.0 (Baseline Audit)  
 > **Trạng thái:** Đã hoàn tất rà soát mã nguồn; benchmark fsync/TPS và nghiệm thu C0 đầy đủ vẫn đang chờ artifact thực nghiệm  
-> **Tài liệu tham chiếu:** [N1_N4_IMPLEMENTATION_PLAN.md](./N1_N4_IMPLEMENTATION_PLAN.md), [NEXT_STEPS_PLAN.md](./NEXT_STEPS_PLAN.md)
+> **Tài liệu tham chiếu:** *(N1_N4_IMPLEMENTATION_PLAN.md và NEXT_STEPS_PLAN.md đã được xoá sau khi hoàn tất; xem [RAFT_CLUSTER_RUNBOOK.md](./RAFT_CLUSTER_RUNBOOK.md) cho vận hành hiện tại)*
 
 ---
 

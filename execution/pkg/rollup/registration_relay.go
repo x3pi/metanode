@@ -264,6 +264,8 @@ type RegistrationRelay struct {
 	isLocked      func(common.Address) bool // reads the on-chain Locked flag
 	lockedHome    func(common.Address) cm.PublicKey
 	isLeader      func() bool // optional Raft leader check: only the leader sends registrations to Parent Chain
+	// optional Raft follower hand-off: re-submits an unsent owned request to the current leader
+	leaderForwarder func(user common.Address, userSig []byte) error
 
 	provisionalProposer func(user common.Address, userSig []byte) error
 	lockProposer        func(user common.Address, homeCluster cm.PublicKey) error
@@ -360,6 +362,14 @@ func (r *RegistrationRelay) SetLeaderChecker(fn func() bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.isLeader = fn
+}
+
+// SetLeaderForwarder configures how a Raft follower hands unsent owned requests (e.g. accepted while it was leader)
+// over to the current leader, so they are not stranded on a node that may never lead again.
+func (r *RegistrationRelay) SetLeaderForwarder(fn func(user common.Address, userSig []byte) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.leaderForwarder = fn
 }
 
 func (r *RegistrationRelay) canSendToParent() bool {
@@ -610,8 +620,13 @@ func (r *RegistrationRelay) verifyUserSig(user common.Address, sig []byte) bool 
 	return false
 }
 
-// Submit accepts a registration request. It is idempotent: an address that is already confirmed, pending, provisional or rejected
+// Submit accepts a registration request. It is idempotent: an address that is already confirmed, pending, or rejected
 // returns that state without enqueueing again; a FAILED request is reset and re-queued.
+//
+// Special case for provisional: if the address is already provisional on-chain but this node has no owned entry for
+// it (e.g. the leader changed before the previous leader could submit SendRegisterAccount to the Parent Chain), we
+// still create an owned entry and enqueue it so the new leader completes the Parent Chain submission. This prevents
+// accounts from being permanently stuck in provisional state across leadership transitions.
 func (r *RegistrationRelay) Submit(user common.Address, userSig []byte) (RegistrationResult, error) {
 	if user == (common.Address{}) {
 		return RegistrationResult{}, errors.New("empty user address")
@@ -623,7 +638,17 @@ func (r *RegistrationRelay) Submit(user common.Address, userSig []byte) (Registr
 		return RegistrationResult{Status: RegStatusConfirmed}, nil
 	}
 	if r.isProvisional != nil && r.isProvisional(user) {
-		return RegistrationResult{Status: RegStatusProvisional}, nil
+		// Check whether we already have an owned entry tracking this submission. If we do, there is
+		// nothing more to do (some leader is already on it). If we don't, the previous leader may have
+		// crashed or stepped down before sending SendRegisterAccount — take ownership now.
+		r.mu.Lock()
+		e, hasOwned := r.entries[user]
+		hasOwnedEntry := hasOwned && !e.watchOnly
+		r.mu.Unlock()
+		if hasOwnedEntry {
+			return RegistrationResult{Status: RegStatusProvisional}, nil
+		}
+		// No owned entry: fall through to submitLocked to create one, then enqueue for Parent submission.
 	}
 	if !r.verifyUserSig(user, userSig) {
 		return RegistrationResult{}, ErrInvalidRegistrationSig
@@ -645,6 +670,11 @@ func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte) (R
 	defer r.mu.Unlock()
 
 	if e, ok := r.entries[user]; ok {
+		if e.watchOnly && e.status == RegStatusProvisional {
+			// Provisional on-chain, but this node only watches it: the request was accepted by a previous leader
+			// that never sent it to the Parent Chain. Take ownership so it gets sent from here.
+			return r.adoptWatchLocked(e, userSig)
+		}
 		switch e.status {
 		case RegStatusPending, RegStatusProvisional, RegStatusRejected, RegStatusConfirmed:
 			return r.resultLocked(e), nil
@@ -679,6 +709,90 @@ func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte) (R
 	}
 	r.entries[user] = e
 	return r.resultLocked(e), nil
+}
+
+// adoptWatchLocked turns a watch-only provisional entry into an owned request carrying userSig and queues it for the
+// Parent Chain. Caller holds r.mu.
+func (r *RegistrationRelay) adoptWatchLocked(e *relayEntry, userSig []byte) (RegistrationResult, error) {
+	if owned, _ := r.countTrackedLocked(); owned >= r.maxTracked {
+		r.evictTerminalLocked()
+		if owned, _ = r.countTrackedLocked(); owned >= r.maxTracked {
+			return RegistrationResult{}, ErrRegistrationBusy
+		}
+	}
+	prev := *e
+	e.watchOnly = false
+	e.watchTx = common.Hash{}
+	e.userSig = append([]byte(nil), userSig...)
+	e.submitted = false
+	e.queued = false
+	e.attempts, e.verifies = 0, 0
+	e.txHash, e.batched = common.Hash{}, false
+	if err := r.saveLocked(e); err != nil {
+		*e = prev
+		return RegistrationResult{}, fmt.Errorf("failed to persist registration request: %w", err)
+	}
+	// A full queue is fine: the request is owned and persisted now, requeueStalled picks it up on a later tick.
+	r.enqueueLocked(e)
+	return r.resultLocked(e), nil
+}
+
+// handOffToLeader runs on Raft followers: owned requests that were never sent to the Parent Chain (accepted while
+// this node was leader) are re-submitted to the current leader, which persists and sends them. On success the local
+// copy goes back to watch-only (already provisional on-chain, still needed for lock co-signing) or is dropped.
+func (r *RegistrationRelay) handOffToLeader() {
+	type item struct {
+		user common.Address
+		sig  []byte
+	}
+	r.mu.Lock()
+	fwd := r.leaderForwarder
+	var items []item
+	if fwd != nil {
+		for u, e := range r.entries {
+			if len(items) >= relayBatchPerTick {
+				break
+			}
+			if !e.watchOnly && !e.submitted && len(e.userSig) > 0 &&
+				(e.status == RegStatusPending || e.status == RegStatusProvisional) {
+				items = append(items, item{user: u, sig: append([]byte(nil), e.userSig...)})
+			}
+		}
+	}
+	isProv := r.isProvisional
+	r.mu.Unlock()
+
+	for _, it := range items {
+		if err := fwd(it.user, it.sig); err != nil {
+			// No reachable leader (election, partition): keep the request and retry next tick.
+			log.Printf("RegistrationRelay: hand-off of %s to the Raft leader failed, will retry: %v", it.user.Hex(), err)
+			return
+		}
+		prov := isProv != nil && isProv(it.user)
+		r.mu.Lock()
+		e, ok := r.entries[it.user]
+		if ok && !e.watchOnly && !e.submitted {
+			if prov {
+				e.watchOnly = true
+				e.userSig = nil
+				e.submitted = true
+				e.queued = false
+				e.status = RegStatusProvisional
+				e.attempts, e.verifies = 0, 0
+				if err := r.saveLocked(e); err != nil {
+					log.Printf("RegistrationRelay: failed to persist hand-off of %s: %v", it.user.Hex(), err)
+				}
+			} else {
+				delete(r.entries, it.user)
+				if r.store != nil {
+					if err := r.store.Delete(it.user); err != nil {
+						log.Printf("RegistrationRelay: failed to drop handed-off request %s: %v", it.user.Hex(), err)
+					}
+				}
+			}
+		}
+		r.mu.Unlock()
+	}
 }
 
 // Status reports the current state of an address. The on-chain flag always wins.
@@ -837,17 +951,24 @@ func (r *RegistrationRelay) ProcessBatch() {
 			break
 		}
 	}
+	// 3. Load persisted entries that did not fit in memory, and re-enqueue stalled owned requests.
+	// Loading from store must happen on every node (not just leaders) so that watchOnly entries are
+	// available for co-signing account locks (quorum f+1 requirement). Only the enqueue-for-send
+	// part is gated by canSend.
+	r.loadStoreIfNeeded()
 	if canSend {
-		// 3. requests that are persisted/tracked but not in the queue (queue was full at restart or on retry, or they did
-		// not fit in memory) are enqueued again, so nothing waits for a user action to be retried.
 		r.requeueStalled()
+	} else {
+		r.handOffToLeader()
 	}
 	r.flushAlerts(false)
 }
 
-// requeueStalled enqueues unsubmitted PENDING/PROVISIONAL requests that are not in the queue, and loads persisted
-// requests that did not fit in memory once there is room.
-func (r *RegistrationRelay) requeueStalled() {
+// loadStoreIfNeeded loads persisted entries that did not fit in memory when there is now room.
+// It runs on every node (leader and followers) so that watchOnly entries are available for
+// co-signing account locks (quorum f+1 requirement). The send/enqueue path is handled separately
+// by requeueStalled, which is only called by leaders.
+func (r *RegistrationRelay) loadStoreIfNeeded() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.storeHasMore && r.store != nil {
@@ -856,6 +977,13 @@ func (r *RegistrationRelay) requeueStalled() {
 			r.loadMoreFromStoreLocked()
 		}
 	}
+}
+
+// requeueStalled enqueues unsubmitted PENDING/PROVISIONAL owned requests that are not in the queue.
+// Store loading is done separately by loadStoreIfNeeded so followers also benefit from it.
+func (r *RegistrationRelay) requeueStalled() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	budget := relayBatchPerTick
 	for _, e := range r.entries {
 		if budget == 0 {

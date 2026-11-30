@@ -108,11 +108,11 @@ type member struct {
 }
 
 type harness struct {
-	mu      sync.Mutex // guards h.m and every member's node pointer against the background load goroutines
-	t       testing.TB
-	m       []*member
-	secret  []byte
-	mutate  func(*config.RaftConfig)
+	mu          sync.Mutex // guards h.m and every member's node pointer against the background load goroutines
+	t           testing.TB
+	m           []*member
+	secret      []byte
+	mutate      func(*config.RaftConfig)
 	tune        func(*raft.Config)
 	wrap        map[string]func(raft.LogStore) raft.LogStore // per node id
 	join        map[string]bool                              // node ids started with join_existing_chain
@@ -121,9 +121,9 @@ type harness struct {
 	onBecome    map[string]func()
 	alertSinks  map[string]func(string)
 	badMu       sync.Mutex
-	badHash map[string]bool // node ids whose BlockHash lies
-	fatalMu sync.Mutex
-	fatals  map[string]error
+	badHash     map[string]bool // node ids whose BlockHash lies
+	fatalMu     sync.Mutex
+	fatals      map[string]error
 }
 
 func newHarness(t testing.TB, n int) *harness {

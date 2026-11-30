@@ -109,22 +109,22 @@ type Node struct {
 	inflight chan inflight
 	metrics  *Metrics
 
-	forwardAddr   map[raft.ServerID]string
-	forwardAddrOf func(raft.ServerID) (string, bool) // test hook (members the static list does not know)
-	member        membership
-	state         stateTransfer
-	logStore      raft.LogStore
-	snapMu        sync.Mutex
-	snapHold      atomic.Bool
-	snapTimer     *time.Timer
-	reloadBase    raft.ReloadableConfig // the configured values a released hold goes back to
-	draining       atomic.Bool // leader is being drained for a leadership transfer: accept no new batches
-	isolated       atomic.Bool // node isolated itself from Raft after unrecoverable leader stall (never crash)
+	forwardAddr    map[raft.ServerID]string
+	forwardAddrOf  func(raft.ServerID) (string, bool) // test hook (members the static list does not know)
+	member         membership
+	state          stateTransfer
+	logStore       raft.LogStore
+	snapMu         sync.Mutex
+	snapHold       atomic.Bool
+	snapTimer      *time.Timer
+	reloadBase     raft.ReloadableConfig // the configured values a released hold goes back to
+	draining       atomic.Bool           // leader is being drained for a leadership transfer: accept no new batches
+	isolated       atomic.Bool           // node isolated itself from Raft after unrecoverable leader stall (never crash)
 	regHandler     RegistrationHandler
 	onBecomeLeader func()
 	alertSink      func(string)
 	client         *http.Client
-	httpSrv       *http.Server
+	httpSrv        *http.Server
 
 	stop     chan struct{}
 	ready    chan struct{} // closed once n.raft is assigned

@@ -154,13 +154,22 @@ func (n *Node) stallWatchdogLoop() {
 			continue
 		}
 
-		// Never step down while a snapshot is running or snapshots are explicitly held.
-		if n.snapHold.Load() || (n.fsm != nil && n.fsm.snapActive.Load()) {
+		hasPendingWork := n.hasPendingExecutionWork(curApplied, curDurable)
+		// Reset the stall clock whenever there is no pending work so the timeout only measures
+		// the duration of an actual stall, not idle time before work arrived. This runs before the
+		// snapshot gate so an idle period spent snapshotting is not counted as a stall either.
+		if !hasPendingWork {
+			lastProgressAt = now
+		}
+
+		// Never step down while snapshots are explicitly held by an operator (bounded: the hold expires).
+		// A running FSM snapshot is NOT a reason to skip: it waits for durable to catch up, so a healthy one
+		// shows durable progress (which resets the stall clock above), while one stuck behind a hung pipeline
+		// never finishes and must not block failover forever.
+		if n.snapHold.Load() {
 			lagStartAt = time.Time{}
 			continue
 		}
-
-		hasPendingWork := n.hasPendingExecutionWork(curApplied, curDurable)
 		stallReady := n.cfg.LeaderStallTimeoutMs > 0 && hasPendingWork && now.Sub(lastProgressAt) >= stallTimeout
 		if !stallReady && !lagEnabled {
 			continue
@@ -174,7 +183,18 @@ func (n *Node) stallWatchdogLoop() {
 		peers := n.probeVoterPeers()
 		voters := n.voterServers()
 		quorum := len(voters)/2 + 1
-		healthy, ahead, lagTarget := evaluatePeerHealth(peers, curApplied, curDurable, uint64(n.cfg.LeaderLagBlocks))
+		// Re-read applied/durable after the network round-trip so we compare peers against
+		// the most current local state, not a sample taken before probing.
+		postApplied := n.raft.AppliedIndex()
+		postDurable := n.currentDurable()
+		if postApplied > curApplied || postDurable > curDurable {
+			// Progress happened while probing; reset baseline and skip failover this tick.
+			lastApplied = postApplied
+			lastDurable = postDurable
+			lastProgressAt = now
+			continue
+		}
+		healthy, ahead, lagTarget := evaluatePeerHealth(peers, postApplied, postDurable, uint64(n.cfg.LeaderLagBlocks))
 		if healthy < quorum {
 			lagStartAt = time.Time{}
 			continue
@@ -188,7 +208,7 @@ func (n *Node) stallWatchdogLoop() {
 			target = &s
 			allowTier2 = true
 			reason = fmt.Sprintf("execution stalled for %v (applied=%d durable=%d, target %s applied=%d durable=%d)",
-				now.Sub(lastProgressAt).Round(time.Millisecond), curApplied, curDurable, ahead.server.ID, ahead.status.AppliedIndex, ahead.status.LastBlock)
+				now.Sub(lastProgressAt).Round(time.Millisecond), postApplied, postDurable, ahead.server.ID, ahead.status.AppliedIndex, ahead.status.LastBlock)
 		} else if lagEnabled && lagTarget != nil {
 			if lagStartAt.IsZero() {
 				lagStartAt = now
@@ -198,7 +218,7 @@ func (n *Node) stallWatchdogLoop() {
 				s := lagTarget.server
 				target = &s
 				reason = fmt.Sprintf("chronic lag >= %d blocks for %v (durable=%d, target %s durable=%d)",
-					n.cfg.LeaderLagBlocks, now.Sub(lagStartAt).Round(time.Millisecond), curDurable, lagTarget.server.ID, lagTarget.status.LastBlock)
+					n.cfg.LeaderLagBlocks, now.Sub(lagStartAt).Round(time.Millisecond), postDurable, lagTarget.server.ID, lagTarget.status.LastBlock)
 			}
 		} else {
 			lagStartAt = time.Time{}
@@ -459,4 +479,3 @@ func (n *Node) dumpGoroutines(prefix string, now time.Time) string {
 	}
 	return path
 }
-

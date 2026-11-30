@@ -8,15 +8,15 @@ import (
 // Metrics collects internal performance counters and timings for a Raft replica.
 type Metrics struct {
 	// Counters
-	StatusFullCount   atomic.Uint64
-	SplitBatchCount   atomic.Uint64
-	PiecesCreated     atomic.Uint64
-	ProposalsEnqueued atomic.Uint64
-	ProposalsDequeued atomic.Uint64
-	EntriesApplied    atomic.Uint64
-	TotalTxs          atomic.Uint64
-	AutoStepDownCount atomic.Uint64
-	AutoIsolateCount  atomic.Uint64
+	StatusFullCount        atomic.Uint64
+	SplitBatchCount        atomic.Uint64
+	PiecesCreated          atomic.Uint64
+	ProposalsEnqueued      atomic.Uint64
+	ProposalsDequeued      atomic.Uint64
+	EntriesApplied         atomic.Uint64
+	TotalTxs               atomic.Uint64
+	AutoStepDownCount      atomic.Uint64
+	AutoIsolateCount       atomic.Uint64
 	FollowerStalledSeconds atomic.Uint64
 
 	// Queue depth
@@ -45,28 +45,28 @@ type Metrics struct {
 
 // MetricsSnapshot is the JSON-serializable snapshot of Metrics.
 type MetricsSnapshot struct {
-	StatusFullCount    uint64  `json:"status_full_count"`
-	SplitBatchCount    uint64  `json:"split_batch_count"`
-	PiecesCreated      uint64  `json:"pieces_created"`
-	ProposalsEnqueued  uint64  `json:"proposals_enqueued"`
-	ProposalsDequeued  uint64  `json:"proposals_dequeued"`
+	StatusFullCount        uint64  `json:"status_full_count"`
+	SplitBatchCount        uint64  `json:"split_batch_count"`
+	PiecesCreated          uint64  `json:"pieces_created"`
+	ProposalsEnqueued      uint64  `json:"proposals_enqueued"`
+	ProposalsDequeued      uint64  `json:"proposals_dequeued"`
 	EntriesApplied         uint64  `json:"entries_applied"`
 	TotalTxs               uint64  `json:"total_txs"`
 	AutoStepDownCount      uint64  `json:"auto_step_down_count"`
 	AutoIsolateCount       uint64  `json:"auto_isolate_count"`
 	FollowerStalledSeconds uint64  `json:"follower_stalled_seconds"`
-	ProposeQDepthMax   uint64  `json:"propose_q_depth_max"`
-	ProposeQDepthAvg   float64 `json:"propose_q_depth_avg"`
-	AvgProposeQWaitMs  float64 `json:"avg_propose_q_wait_ms"`
-	MaxProposeQWaitMs  float64 `json:"max_propose_q_wait_ms"`
-	AvgRaftApplyMs     float64 `json:"avg_raft_apply_ms"`
-	MaxRaftApplyMs     float64 `json:"max_raft_apply_ms"`
-	AvgFsmDecodeMs     float64 `json:"avg_fsm_decode_ms"`
-	AvgFsmBuildMs      float64 `json:"avg_fsm_build_ms"`
-	AvgFsmSinkWaitMs   float64 `json:"avg_fsm_sink_wait_ms"`
-	AvgBoltStoreMs     float64 `json:"avg_bolt_store_ms"`
-	MaxBoltStoreMs     float64 `json:"max_bolt_store_ms"`
-	TotalBoltStoreLogs uint64  `json:"total_bolt_store_logs"`
+	ProposeQDepthMax       uint64  `json:"propose_q_depth_max"`
+	ProposeQDepthAvg       float64 `json:"propose_q_depth_avg"`
+	AvgProposeQWaitMs      float64 `json:"avg_propose_q_wait_ms"`
+	MaxProposeQWaitMs      float64 `json:"max_propose_q_wait_ms"`
+	AvgRaftApplyMs         float64 `json:"avg_raft_apply_ms"`
+	MaxRaftApplyMs         float64 `json:"max_raft_apply_ms"`
+	AvgFsmDecodeMs         float64 `json:"avg_fsm_decode_ms"`
+	AvgFsmBuildMs          float64 `json:"avg_fsm_build_ms"`
+	AvgFsmSinkWaitMs       float64 `json:"avg_fsm_sink_wait_ms"`
+	AvgBoltStoreMs         float64 `json:"avg_bolt_store_ms"`
+	MaxBoltStoreMs         float64 `json:"max_bolt_store_ms"`
+	TotalBoltStoreLogs     uint64  `json:"total_bolt_store_logs"`
 }
 
 func (m *Metrics) RecordStatusFull() {
@@ -209,28 +209,28 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	}
 
 	return MetricsSnapshot{
-		StatusFullCount:    m.StatusFullCount.Load(),
-		SplitBatchCount:    m.SplitBatchCount.Load(),
-		PiecesCreated:      m.PiecesCreated.Load(),
-		ProposalsEnqueued:  enq,
-		ProposalsDequeued:  deq,
+		StatusFullCount:        m.StatusFullCount.Load(),
+		SplitBatchCount:        m.SplitBatchCount.Load(),
+		PiecesCreated:          m.PiecesCreated.Load(),
+		ProposalsEnqueued:      enq,
+		ProposalsDequeued:      deq,
 		EntriesApplied:         m.EntriesApplied.Load(),
 		TotalTxs:               m.TotalTxs.Load(),
 		AutoStepDownCount:      m.AutoStepDownCount.Load(),
 		AutoIsolateCount:       m.AutoIsolateCount.Load(),
 		FollowerStalledSeconds: m.FollowerStalledSeconds.Load(),
-		ProposeQDepthMax:   m.ProposeQDepthMax.Load(),
-		ProposeQDepthAvg:   avgDepth,
-		AvgProposeQWaitMs:  avgQWaitMs,
-		MaxProposeQWaitMs:  float64(qMaxNs) / 1e6,
-		AvgRaftApplyMs:     avgApplyMs,
-		MaxRaftApplyMs:     float64(applyMaxNs) / 1e6,
-		AvgFsmDecodeMs:     avgFsmDecodeMs,
-		AvgFsmBuildMs:      avgFsmBuildMs,
-		AvgFsmSinkWaitMs:   avgFsmSinkMs,
-		AvgBoltStoreMs:     avgBoltMs,
-		MaxBoltStoreMs:     float64(boltMaxNs) / 1e6,
-		TotalBoltStoreLogs: m.BoltStoreLogsTotal.Load(),
+		ProposeQDepthMax:       m.ProposeQDepthMax.Load(),
+		ProposeQDepthAvg:       avgDepth,
+		AvgProposeQWaitMs:      avgQWaitMs,
+		MaxProposeQWaitMs:      float64(qMaxNs) / 1e6,
+		AvgRaftApplyMs:         avgApplyMs,
+		MaxRaftApplyMs:         float64(applyMaxNs) / 1e6,
+		AvgFsmDecodeMs:         avgFsmDecodeMs,
+		AvgFsmBuildMs:          avgFsmBuildMs,
+		AvgFsmSinkWaitMs:       avgFsmSinkMs,
+		AvgBoltStoreMs:         avgBoltMs,
+		MaxBoltStoreMs:         float64(boltMaxNs) / 1e6,
+		TotalBoltStoreLogs:     m.BoltStoreLogsTotal.Load(),
 	}
 }
 

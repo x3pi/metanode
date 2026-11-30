@@ -46,9 +46,9 @@
 | B2, B4, B5–B8 | **Sau A0** | Phụ thuộc quyết định "mở rộng Gateway hiện có hay xây song song" |
 | B3 (Parent Chain Float) | **Chưa** | Chờ A0 — có nguy cơ trùng `PerChainAllocation`/`AttestCommit`/`ClaimMessage` đã audit |
 | C0 (spike) | **Có, nên làm sớm** | Điểm nối đã tìm ra (dưới); cần chứng minh thực thi xác định giữa 2 tiến trình |
-| C1 | **Đã làm (2026-09-26)** | Xem `NEXT_STEPS_PLAN.md` N3 |
-| C2 | **Đã làm tập con khả thi (2026-09-26)** | Xem `NEXT_STEPS_PLAN.md` N3b (còn mất điện giữa fsync thật, đa máy) |
-| C4 | **Đã làm (2026-09-27)** | Xem `NEXT_STEPS_PLAN.md` N3c và `RAFT_CLUSTER_RUNBOOK.md` |
+| C1 | **Đã làm (2026-09-26)** | Xem ~~`NEXT_STEPS_PLAN.md`~~ N3 (tài liệu đã xoá) |
+| C2 | **Đã làm tập con khả thi (2026-09-26)** | Xem ~~`NEXT_STEPS_PLAN.md`~~ N3b (tài liệu đã xoá) (còn mất điện giữa fsync thật, đa máy) |
+| C4 | **Đã làm (2026-09-27)** | Xem ~~`NEXT_STEPS_PLAN.md`~~ N3c (tài liệu đã xoá) và `RAFT_CLUSTER_RUNBOOK.md` |
 | C3, C5–C6, D1 | **Chưa** | C3 chờ B9 |
 
 **Điểm đã xác minh — điểm nối vào xử lý block Go:**
@@ -372,7 +372,7 @@ Chi tiết, schema và test `T-AN-*` ở `SEQUENCER_PARENT_ANCHORING.md`. **Ph�
 | A0 | Phân tích khoảng cách với Gateway hiện có | S | — | ☑ |
 | A1 | Sửa tài liệu thiết kế | S | A0 | ☑ |
 | A2 | Chốt đặc tả dữ liệu | S | A1 | ☑ |
-| C0 | **Spike: cấp ExecutableBlock từ Go, thực thi xác định** | M | A2 | ☑ (theo D1, 2026-09-26; còn điều kiện chưa đo — xem `NEXT_STEPS_PLAN.md` mục 2) |
+| C0 | **Spike: cấp ExecutableBlock từ Go, thực thi xác định** | M | A2 | ☑ (theo D1, 2026-09-26; còn điều kiện chưa đo — xem ~~`NEXT_STEPS_PLAN.md`~~ mục 2 (tài liệu đã xoá)) |
 | B1 | State machine thuần | M | A2 | ☑ |
 | B2 | Store per-key | M | B1 | ☑ |
 | B3 | Parent Chain: Float + Claimed | L | A0, A2 | ☐ |

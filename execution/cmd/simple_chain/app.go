@@ -467,6 +467,10 @@ func NewApp(configFilePath string, logLevel int) (*App, error) {
 		app.regRelay.SetOnStatusChanged(app.regTracker.PushResult)
 		if raftMode {
 			app.regRelay.SetLeaderChecker(raftfeed.IsLeader)
+			app.regRelay.SetLeaderForwarder(func(user e_common.Address, userSig []byte) error {
+				_, err := raftfeed.ForwardRegisterAccount(user, userSig)
+				return err
+			})
 			raftfeed.SetRegistrationHandler(&registrationRelayAdapter{relay: app.regRelay})
 		}
 	}
@@ -481,6 +485,24 @@ func NewApp(configFilePath string, logLevel int) (*App, error) {
 			parentClient.ResetNonce()
 			if rollupOn {
 				registrar.ensure(parentClient, nodeAddr, nodePub, clusterSig, clusterID)
+				// If ensure did not complete (transient Parent outage), retry periodically while
+				// still leader. Max 5 retries with 30s intervals; a future leadership transition
+				// will also re-trigger ensure() from scratch via SetOnBecomeLeader.
+				go func() {
+					const maxRetries = 5
+					ticker := time.NewTicker(30 * time.Second)
+					defer ticker.Stop()
+					for i := 0; i < maxRetries; i++ {
+						<-ticker.C
+						if !raftfeed.IsLeader() {
+							return
+						}
+						if registrar.done() {
+							return
+						}
+						registrar.ensure(parentClient, nodeAddr, nodePub, clusterSig, clusterID)
+					}
+				}()
 			}
 		})
 	}
@@ -1773,6 +1795,13 @@ type nodeSelfRegistrar struct {
 	mu          sync.Mutex
 	acctDone    bool
 	clusterDone bool
+}
+
+// done reports whether both account and cluster registrations have completed successfully.
+func (r *nodeSelfRegistrar) done() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.acctDone && r.clusterDone
 }
 
 // ensure checks account and cluster registration independently and only marks each done once

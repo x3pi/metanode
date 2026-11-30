@@ -190,8 +190,8 @@ func TestCluster_UniformSlownessDoesNotCascade(t *testing.T) {
 	h.assertIdentical(h.m...)
 }
 
-// TestCluster_StallDuringSnapshotDoesNotStepDown ensures that blocking FSM/execution while a Raft
-// snapshot (or snapHold) is active does NOT cause the leader to step down prematurely.
+// TestCluster_StallDuringSnapshotDoesNotStepDown ensures that blocking FSM/execution while snapshots are held by
+// an operator (snapHold) does NOT cause the leader to step down.
 func TestCluster_StallDuringSnapshotDoesNotStepDown(t *testing.T) {
 	h := newHarness(t, 3)
 	h.sinkCap = 1
@@ -221,16 +221,61 @@ func TestCluster_StallDuringSnapshotDoesNotStepDown(t *testing.T) {
 		return l0.node.IsLeader() && l0.node.Metrics().AutoStepDownCount == 0
 	})
 
-	// Also verify snapActive flag inside FSM blocks step-down even when snapHold is false.
-	l0.node.fsm.snapActive.Store(true)
 	l0.node.snapHold.Store(false)
-	assertRemainsTrue(t, 450*time.Millisecond, "must not step down while FSM snapshot is active", func() bool {
-		return l0.node.IsLeader() && l0.node.Metrics().AutoStepDownCount == 0
-	})
-	l0.node.fsm.snapActive.Store(false)
-
 	l0.disk.setSinkBlocked(false)
 	<-donePoke
+}
+
+// TestCluster_StuckSnapshotDoesNotBlockFailover: an FSM snapshot waits for the pipeline to make every delivered
+// block durable. If the leader's pipeline hangs, that snapshot never finishes; the watchdog must still transfer
+// leadership instead of skipping every tick while the snapshot is running.
+func TestCluster_StuckSnapshotDoesNotBlockFailover(t *testing.T) {
+	h := newHarness(t, 3)
+	h.mutate = func(rc *config.RaftConfig) {
+		rc.LeaderStallTimeoutMs = 300
+		rc.StepDownMinIntervalSec = 10
+	}
+	h.startAll()
+
+	l0 := h.leader()
+	h.submit(l0, testBatch(t, 0))
+	h.waitBlocks(1, h.m...)
+
+	// Hang l0's pipeline with work outstanding (delivered > durable), then start a snapshot behind it.
+	l0.disk.setSinkBlocked(true)
+	h.submit(l0, testBatch(t, 1))
+	h.submit(l0, testBatch(t, 2))
+	snapDone := make(chan error, 1)
+	go func() { snapDone <- l0.node.raft.Snapshot().Error() }()
+	waitUntil(t, testTimeout(5*time.Second), "the snapshot is stuck behind the hung pipeline", func() bool {
+		return l0.node.fsm.snapActive.Load()
+	})
+
+	waitUntil(t, testTimeout(10*time.Second), "leadership moves away from the hung leader", func() bool {
+		for _, m := range h.m {
+			if m != l0 && m.node != nil && m.node.IsLeader() {
+				return true
+			}
+		}
+		return false
+	})
+	if got := l0.node.Metrics().AutoStepDownCount; got == 0 {
+		t.Fatalf("AutoStepDownCount=%d, want > 0", got)
+	}
+	h.fatalMu.Lock()
+	fatal := h.fatals[l0.id]
+	h.fatalMu.Unlock()
+	if fatal != nil {
+		t.Fatalf("hung leader must not crash: %v", fatal)
+	}
+
+	// Releasing the pipeline lets the snapshot finish (or fail cleanly); nothing is lost.
+	l0.disk.setSinkBlocked(false)
+	select {
+	case <-snapDone:
+	case <-time.After(testTimeout(10 * time.Second)):
+		t.Fatal("snapshot did not return after the pipeline was released")
+	}
 }
 
 // TestCluster_TransferTargetsHealthyPeer ensures that if one follower is healthy and ahead while the
@@ -549,10 +594,10 @@ func TestWatchdog_UnresponsivePeerIsNotTarget(t *testing.T) {
 }
 
 // TestWatchdog_Tier2IsolatesWithoutCrashAndFollowerStallAlerts verifies:
-// 1. When Tier 1 leadership transfer fails, Tier 2 isolates the node, writes a goroutine dump,
-//    emits an alert, sets Ready()=false and Isolated()=true, and NEVER crashes (OnFatal untouched).
-// 2. When a follower stalls on sink execution for >= FollowerStallAlertSec, FollowerStalledSeconds
-//    increments, a goroutine dump is written, and AlertSink receives an escalating alert.
+//  1. When Tier 1 leadership transfer fails, Tier 2 isolates the node, writes a goroutine dump,
+//     emits an alert, sets Ready()=false and Isolated()=true, and NEVER crashes (OnFatal untouched).
+//  2. When a follower stalls on sink execution for >= FollowerStallAlertSec, FollowerStalledSeconds
+//     increments, a goroutine dump is written, and AlertSink receives an escalating alert.
 func TestWatchdog_Tier2IsolatesWithoutCrashAndFollowerStallAlerts(t *testing.T) {
 	h := newHarness(t, 3)
 	var alertsMu sync.Mutex
@@ -924,5 +969,44 @@ func BenchmarkCluster_MaxUnappliedEntries(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestWatchdog_IdleLeaderDoesNotFalseStall is a regression guard: a leader idle for longer than the stall threshold
+// must not step down when work arrives and its execution lags briefly (shorter than the threshold) behind followers.
+// The exact race fixed in the watchdog (a tick landing between Submit and the Raft dispatch) is too narrow to force
+// deterministically here; this covers the observable post-idle behaviour.
+func TestWatchdog_IdleLeaderDoesNotFalseStall(t *testing.T) {
+	h := newHarness(t, 3)
+	h.mutate = func(rc *config.RaftConfig) {
+		rc.LeaderStallTimeoutMs = 1000
+	}
+	h.startAll()
+	l := h.leader()
+	h.submit(l, testBatch(t, 0))
+	h.waitBlocks(1, h.m...)
+
+	// Idle for well over the stall threshold with no pending work.
+	time.Sleep(1500 * time.Millisecond)
+
+	// New work arrives while the leader's execution is briefly slow: followers execute it, the leader does not
+	// for ~600ms (several watchdog ticks, still below the 1000ms threshold).
+	l.disk.setSinkBlocked(true)
+	h.submit(l, testBatch(t, 1))
+	var followers []*member
+	for _, m := range h.m {
+		if m != l {
+			followers = append(followers, m)
+		}
+	}
+	h.waitBlocks(2, followers...)
+	assertRemainsTrue(t, 600*time.Millisecond, "leader must not step down on a brief post-idle lag", func() bool {
+		return l.node.IsLeader() && !l.node.Isolated()
+	})
+	l.disk.setSinkBlocked(false)
+	h.waitBlocks(2, l)
+
+	if got := l.node.metrics.AutoStepDownCount.Load(); got != 0 {
+		t.Fatalf("AutoStepDownCount=%d, want 0 (false stall after idle)", got)
 	}
 }
