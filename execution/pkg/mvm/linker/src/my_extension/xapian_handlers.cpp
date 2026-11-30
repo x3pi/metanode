@@ -108,7 +108,6 @@ extern std::string decimalToHex(int decimal);
 extern std::vector<uint8_t> getInputWithoutOpcode(const mvm::Code &input);
 extern uint64_t hex_to_uint64(const std::string &hex_str);
 extern std::optional<int64_t> hex_to_int64(const std::string &hex_str);
-extern void printDocInfo(const std::vector<std::string> &docInfo);
 
 // Forward declarations for ABI encode/decode (defined in
 // abi_decode.hpp/abi_encode.hpp, already compiled via my_extension.cpp — do NOT
@@ -259,10 +258,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       std::filesystem::path fullPath =
           mvm::createFullPath(address, extracted_str);
 
-      std::cerr << "[DEBUG] XAPIAN_GET_OR_CREATE_DB: dbname=" << extracted_str
-                << " fullPath=" << fullPath.string() << " address=" << address
-                << std::endl;
-
       if (!std::filesystem::exists(fullPath)) {
         std::error_code ec;
         std::filesystem::create_directories(fullPath, ec);
@@ -276,22 +271,11 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
           }
           return mvm::Code(32, 0);
         }
-        std::cerr << "[DEBUG] XAPIAN_GET_OR_CREATE_DB: created directory: "
-                  << fullPath.string() << std::endl;
-      } else {
-        std::cerr
-            << "[DEBUG] XAPIAN_GET_OR_CREATE_DB: directory already exists: "
-            << fullPath.string() << std::endl;
       }
 
       auto manager =
           XapianManager::getInstance(extracted_str, address, isReset);
-      if (manager) {
-        if (!this->isOffChain) {
-        }
-        std::cerr << "[DEBUG] XAPIAN_GET_OR_CREATE_DB: OK dbname="
-                  << extracted_str << std::endl;
-      } else {
+      if (!manager) {
         std::cerr
             << "[ERROR] XAPIAN_GET_OR_CREATE_DB: getInstance returned null for "
             << fullPath.string() << std::endl;
@@ -354,10 +338,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       if (this->txHash && prev != 0 && prev != *(this->txHash)) {
           manager->record_doc_writer_predecessor(newDocID, *(this->txHash), prev);
       }
-
-      std::cerr << "[DEBUG] XAPIAN_NEW_DOCUMENT: dbname=" << dbname
-                << " blockNumber=" << mvm::uint256_to_double(blockNumber)
-                << " newDocID=" << newDocID << std::endl;
 
       if (newDocID.empty() || newDocID == "0") {
         std::cerr << "[ERROR] XAPIAN_NEW_DOCUMENT: new_document returned 0 "
@@ -480,7 +460,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       json uint256Abi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(docInfo);
       auto encodedData = encodeArgument(uint256Abi, hexNumber);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -552,12 +531,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
           manager->record_doc_writer_predecessor(docIdStr, *(this->txHash), prev);
       }
       auto docInfo = manager->add_term(docIdStr, input_argument["term"], blockNumber, this->mvmId, this->txHash);
-
-      std::cerr << "[DEBUG] XAPIAN_ADD_TERM_DOCUMENT: dbname=" << dbname
-                << " inputDocId=" << static_cast<int>(number)
-                << " term=" << term
-                << " blockNumber=" << mvm::uint256_to_double(blockNumber)
-                << " returnedDocId=" << docInfo << std::endl;
 
       if (docInfo.empty() || docInfo == "0") {
         std::cerr << "[ERROR] XAPIAN_ADD_TERM_DOCUMENT: add_term returned 0 "
@@ -631,13 +604,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
                               hex_to_uint64(input_argument["weight"]),
                               input_argument["prefix"], blockNumber, this->mvmId, this->txHash);
 
-      std::cerr << "[DEBUG] XAPIAN_INDEX_TEXT_DOCUMENT: dbname=" << dbname
-                << " inputDocId=" << static_cast<int>(docId)
-                << " prefix=" << input_argument["prefix"].get<std::string>()
-                << " text=" << input_argument["text"].get<std::string>()
-                << " blockNumber=" << mvm::uint256_to_double(blockNumber)
-                << " returnedDocId=" << docInfo << std::endl;
-
       if (docInfo.empty() || docInfo == "0") {
         std::cerr
             << "[ERROR] XAPIAN_INDEX_TEXT_DOCUMENT: index_text returned 0 "
@@ -704,12 +670,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       }
       auto docInfo =
           manager->set_data(docIdStr, rawData, blockNumber, this->mvmId, this->txHash);
-
-      std::cerr << "[DEBUG] XAPIAN_SET_DATA_DOCUMENT: dbname=" << dbname
-                << " inputDocId=" << static_cast<int>(number)
-                << " data=" << rawData
-                << " blockNumber=" << mvm::uint256_to_double(blockNumber)
-                << " returnedDocId=" << docInfo << std::endl;
 
       if (docInfo.empty() || docInfo == "0") {
         std::cerr << "[ERROR] XAPIAN_SET_DATA_DOCUMENT: set_data returned 0 "
@@ -782,7 +742,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       std::string value = docInfo;
 
       auto encodedData = encodeArgument(uint256Abi, value);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -893,13 +852,11 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
           writerHash = &writerHashValue;
       }
       auto docInfo = manager->get_terms(mvm::to_hex_string_fixed(number, 64), blockNumber, this->txHash, writerHash);
-      printDocInfo(docInfo);
 
       json stringArrayAbi = {{"type", "string[]"}};
       auto encodedData =
           encodeArgument(stringArrayAbi, joinStringArgument(docInfo));
 
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -962,7 +919,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
 
       json stringAbi = {{"type", "string"}};
       auto encodedData = encodeArgument(stringAbi, docInfo);
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -1164,18 +1120,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
           product_prefix_map, stem_lang, stop_words_list, offset, limit,
           sort_by_value_slot, sort_ascending, range_filters, blockNumber);
 
-      std::cerr << "[searcher] Search completed." << std::endl;
-      std::cerr << "[searcher] Total estimated: " << total1 << std::endl;
-      std::cerr << "[searcher] Results size: " << results1.size() << std::endl;
-
-      for (size_t i = 0; i < results1.size(); ++i) {
-        std::cerr << "  Result[" << i << "]: DocID=" << results1[i].docid
-                  << ", Data=" << results1[i].data.substr(0, 100)
-                  << (results1[i].data.length() > 100 ? "..." : "")
-                  << std::endl;
-      }
-      std::cerr << "-----------------------------" << std::endl;
-
       auto dataReturn = searcher.encodeSearchResultsPage(total1, results1);
       return addOffsetPrefix(dataReturn);
     }
@@ -1223,7 +1167,6 @@ mvm::Code MyExtension::FullDatabase(mvm::Code input, mvm::Address address,
       json stringAbi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(status);
       auto encodedData = encodeArgument(stringAbi, hexNumber);
-      printHex(encodedData);
       return encodedData;
     }
   } catch (const Xapian::Error &e) {
@@ -1535,7 +1478,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       json uint256Abi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(docInfo);
       auto encodedData = encodeArgument(uint256Abi, hexNumber);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -1814,7 +1756,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       std::string value = docInfo;
 
       auto encodedData = encodeArgument(uint256Abi, value);
-      printHex(encodedData);
 
       return encodedData;
     }
@@ -1934,13 +1875,11 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
           writerHash = &writerHashValue;
       }
       auto docInfo = manager->get_terms(mvm::to_hex_string_fixed(number, 64), blockNumber, this->txHash, writerHash);
-      printDocInfo(docInfo);
 
       json stringArrayAbi = {{"type", "string[]"}};
       auto encodedData =
           encodeArgument(stringArrayAbi, joinStringArgument(docInfo));
 
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -2001,7 +1940,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
 
       json stringAbi = {{"type", "string"}};
       auto encodedData = encodeArgument(stringAbi, docInfo);
-      printHex(encodedData);
       return addOffsetPrefix(encodedData);
     }
 
@@ -2206,7 +2144,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       // searcher.dumpIndex(); // Added dumpIndex for debugging
 
       auto dataReturn = searcher.encodeSearchResultsPage(total1, results1);
-      std::cerr << "[searcher] results1 size: " << results1.size() << std::endl;
 
       return addOffsetPrefix(dataReturn);
     }
@@ -2255,7 +2192,6 @@ mvm::Code MyExtension::FullDatabaseV1(mvm::Code input, mvm::Address address,
       json stringAbi = {{"type", "uint256"}};
       std::string hexNumber = decimalToHex(status);
       auto encodedData = encodeArgument(stringAbi, hexNumber);
-      printHex(encodedData);
       return encodedData;
     }
   } catch (const Xapian::Error &e) {

@@ -63,8 +63,10 @@ type AccountStateDB struct {
 
 	lockedFlag   atomic.Bool        // CHANGED: Use atomic.Bool
 	trieWarmed   atomic.Bool        // Tracks whether LevelDB cache is warm (skip PreWarm after first block)
-	isFlatTrie   bool               // TPS OPT: Cached flag — true if trie is *FlatStateTrie (thread-safe Get, skip muTrie lock)
-	accountLocks [65536]sync.Mutex // Sharded value locks for concurrent account mutations (noscan, zero per-lock heap allocs)
+	isFlatTrie     bool         // TPS OPT: Cached flag — true if trie is *FlatStateTrie (thread-safe Get, skip muTrie lock)
+	lockShards     int          // Power of 2: defaultAccountLockShards on-chain, offChainAccountLockShards off-chain
+	accountLocksMu sync.Once    // Lazily allocates accountLocks on first mutation (0 B for read-only DBs)
+	accountLocks   []sync.Mutex // Sharded value locks for concurrent account mutations
 
 	// and updating the live trie reference) happens atomically.
 	muCommit sync.Mutex
@@ -91,10 +93,31 @@ type AccountStateDB struct {
 	blocksSinceLoadedClear uint32
 }
 
-// NewAccountStateDB creates a new instance of AccountStateDB.
+const (
+	defaultAccountLockShards  = 65536
+	offChainAccountLockShards = 256
+)
+
+// NewAccountStateDB creates a new instance of AccountStateDB for on-chain execution (65536 lazy lock shards).
 func NewAccountStateDB(
 	trie p_trie.StateTrie,
 	db storage.Storage,
+) *AccountStateDB {
+	return newAccountStateDB(trie, db, defaultAccountLockShards)
+}
+
+// NewOffChainAccountStateDB creates a lightweight AccountStateDB for off-chain/read-only queries (256 lazy lock shards).
+func NewOffChainAccountStateDB(
+	trie p_trie.StateTrie,
+	db storage.Storage,
+) *AccountStateDB {
+	return newAccountStateDB(trie, db, offChainAccountLockShards)
+}
+
+func newAccountStateDB(
+	trie p_trie.StateTrie,
+	db storage.Storage,
+	lockShards int,
 ) *AccountStateDB {
 	if trie == nil {
 		// Handle case where trie might be nil, perhaps initialize an empty one?
@@ -130,6 +153,7 @@ func NewAccountStateDB(
 		loadedAccounts: utils.NewShardedAddressMap[types.AccountState](),
 		persistReady:   initReady,
 		isFlatTrie:     isThreadSafeRead,
+		lockShards:     lockShards,
 	}
 	return db_instance
 }
@@ -137,6 +161,38 @@ func NewAccountStateDB(
 // getShardIndex returns a 16-bit shard index from the first 2 bytes of the address.
 func getShardIndex(address common.Address) uint16 {
 	return uint16(address[0])<<8 | uint16(address[1])
+}
+
+func (db *AccountStateDB) ensureAccountLocks() {
+	db.accountLocksMu.Do(func() {
+		n := db.lockShards
+		if n <= 0 {
+			n = defaultAccountLockShards
+		}
+		db.accountLocks = make([]sync.Mutex, n)
+	})
+}
+
+func (db *AccountStateDB) accountLock(address common.Address) *sync.Mutex {
+	db.ensureAccountLocks()
+	idx := int(getShardIndex(address)) & (len(db.accountLocks) - 1)
+	return &db.accountLocks[idx]
+}
+
+// accountLockPair returns two mutexes ordered by shard index (or identical pointers if same shard).
+func (db *AccountStateDB) accountLockPair(from, to common.Address) (*sync.Mutex, *sync.Mutex) {
+	db.ensureAccountLocks()
+	mask := len(db.accountLocks) - 1
+	s1 := int(from[0]) & mask
+	s2 := int(to[0]) & mask
+	if s1 == s2 {
+		mu := &db.accountLocks[s1]
+		return mu, mu
+	}
+	if s1 > s2 {
+		s1, s2 = s2, s1
+	}
+	return &db.accountLocks[s1], &db.accountLocks[s2]
 }
 
 // ReloadTrie replaces the current trie with a new one based on the given root hash.

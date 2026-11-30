@@ -115,13 +115,12 @@ func (bp *BlockProcessor) createBlockFromResults(processResults tx_processor.Pro
 		}
 	}
 
-	if len(processResults.Transactions) > 0 {
-		logger.Info("[PERF] Block #%d Phase 1 Root Calc Breakdown:\n   - receiptsRoot:             %v (%d receipts)\n   - txsRoot:                  %v (%d txs)",
-			currentBlockNumber, receiptsRootDuration, len(processResults.Receipts), txsRootDuration, len(processResults.Transactions))
-	}
-
 	// Record phase times
 	phase1Elapsed := time.Since(overallStart)
+	if len(processResults.Transactions) > 0 && phase1Elapsed > 50*time.Millisecond {
+		logger.Warn("[PERF] Slow Block #%d Phase 1 Root Calc (%v): receiptsRoot=%v (%d receipts), txsRoot=%v (%d txs)",
+			currentBlockNumber, phase1Elapsed.Round(time.Millisecond), receiptsRootDuration, len(processResults.Receipts), txsRootDuration, len(processResults.Transactions))
+	}
 	pipeline.GlobalBlockTraceStore.AddPhase1Time(currentBlockNumber, 0, receiptsRootDuration.Microseconds(), txsRootDuration.Microseconds(), phase1Elapsed.Microseconds())
 
 	// Phase 2: Create Block Data
@@ -503,12 +502,11 @@ func (bp *BlockProcessor) createBlockFromResults(processResults tx_processor.Pro
 	logger.Debug("⚡ [PIPELINE] Block #%d dispatched to commitWorker (non-blocking, GEI=%d)",
 		currentBlockNumber, globalExecIndex)
 
-	if len(processResults.Transactions) > 0 {
-		logger.Info("[PERF] Block #%d Phase 4 Job Prep & Snap Breakdown:\n   - Trie Snap:                %v\n   - Account Snap:             %v\n   - SC Snap:                  %v\n   - Stake Snap:               %v\n   - Mapping Gen:              %v\n   - commitChannel Push:       %v",
-			bl.Header().BlockNumber(), tTrie, tAccount, tContract, tStake, tMapping, tDispatch)
-	}
-
 	phase4Elapsed := time.Since(phase4Start)
+	if len(processResults.Transactions) > 0 && phase4Elapsed > 50*time.Millisecond {
+		logger.Warn("[PERF] Slow Block #%d Phase 4 (%v): trie=%v acc=%v sc=%v stake=%v map=%v dispatch=%v",
+			bl.Header().BlockNumber(), phase4Elapsed.Round(time.Millisecond), tTrie, tAccount, tContract, tStake, tMapping, tDispatch)
+	}
 	overallElapsed := time.Since(overallStart)
 
 	pipeline.GlobalBlockTraceStore.AddPhase2to4Time(currentBlockNumber, phase2Elapsed.Microseconds(), phase31Elapsed.Microseconds(), phase32Elapsed.Microseconds(), phase4Elapsed.Microseconds(), tDispatch.Microseconds())
@@ -545,8 +543,8 @@ func (bp *BlockProcessor) createBlockFromResults(processResults tx_processor.Pro
 		}
 	}
 
-	if len(processResults.Transactions) > 0 {
-		logger.Info("📦 [batch_id=%s] === Block Creation Time %d (In Memory) [%d txs] === 📦\n   - Phase 1 (Root Calc):      %v\n   - Phase 2 (Block Data):     %v\n   - Phase 3.1 (Mapping):      %v\n   - Phase 3.2 (Trie Commit):  %v\n   - Phase 4 (Job Prep & Snap):%v\n   - 🚀 TOTAL (IN-MEMORY):     %v",
+	if len(processResults.Transactions) > 0 && overallElapsed > 100*time.Millisecond {
+		logger.Warn("📦 [batch_id=%s] === Slow Block Creation %d (In Memory) [%d txs] === phase1=%v phase2=%v phase3.1=%v phase3.2=%v phase4=%v total=%v",
 			batchID, bl.Header().BlockNumber(), len(processResults.Transactions),
 			phase1Elapsed, phase2Elapsed, phase31Elapsed, phase32Elapsed, phase4Elapsed, overallElapsed)
 	}

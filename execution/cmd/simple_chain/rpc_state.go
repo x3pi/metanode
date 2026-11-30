@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -28,7 +29,12 @@ import (
 	mt_types "github.com/meta-node-blockchain/meta-node/types"
 )
 
-func (api *MetaAPI) Call(ctx context.Context, rawInput json.RawMessage, blockNrOrHash *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+func (api *MetaAPI) Call(ctx context.Context, rawInput json.RawMessage, blockNrOrHash *rpc.BlockNumberOrHash) (_ hexutil.Bytes, retErr error) {
+	startTime := time.Now()
+	defer func() {
+		recordHTTPOffChainRPC(false, retErr, time.Since(startTime))
+	}()
+
 	// Chuyển yêu cầu đến hàm xử lý song song
 	resultChan := make(chan CallResult, 1) // Channel để nhận kết quả
 
@@ -43,7 +49,6 @@ func (api *MetaAPI) Call(ctx context.Context, rawInput json.RawMessage, blockNrO
 	// Chờ kết quả từ goroutine
 	result := <-resultChan
 	if result.Rs != nil && result.Rs.Exception() == mt_proto.EXCEPTION_ERR_EXECUTION_REVERTED {
-		logger.Info(result)
 		return nil, newRevertError(result.Result)
 	}
 	return result.Result, result.Error
@@ -375,10 +380,8 @@ func (api *MetaAPI) resolveAccountState(ctx context.Context, address common.Addr
 	changelogDB := api.App.chainState.GetChangelogDB()
 	isHistorical := foundBlockNumber && targetBlockNumber <= storage.GetLastBlockNumber()
 	if changelogDB != nil && isHistorical {
-		logger.Info("🔍 [DEBUG-RPC] Resolving historical state for %x at block %d using StateChangelogDB", address.Bytes(), targetBlockNumber)
 		stateBytes, err := changelogDB.GetStateAt(address.Bytes(), targetBlockNumber)
 		if err == nil {
-			logger.Info("🔍 [DEBUG-RPC] StateChangelogDB found entry for %x at block %d, len(bytes)=%d", address.Bytes(), targetBlockNumber, len(stateBytes))
 			if len(stateBytes) == 0 {
 				// Address explicitly deleted or does not exist
 				return nil, nil
@@ -386,17 +389,14 @@ func (api *MetaAPI) resolveAccountState(ctx context.Context, address common.Addr
 			// Unmarshal the protobuf bytes
 			as := &state.AccountState{}
 			if errUnmarshal := as.Unmarshal(stateBytes); errUnmarshal == nil {
-				logger.Info("🔍 [DEBUG-RPC] Successfully unmarshaled AccountState for %x at block %d: Balance=%s, Nonce=%d", address.Bytes(), targetBlockNumber, as.Balance().String(), as.Nonce())
 				return as, nil
 			} else {
 				logger.Warn("⚠️ [RPC] Failed to unmarshal historical state for %x at block %d: %v", address, targetBlockNumber, errUnmarshal)
 			}
 		} else {
-			logger.Info("🔍 [DEBUG-RPC] StateChangelogDB GetStateAt returned error for %x at block %d: %v", address.Bytes(), targetBlockNumber, err)
 			if mt_trie.GetStateBackend() == mt_trie.BackendNOMT {
 				startBlock := changelogDB.GetStartBlock()
 				hasAny := changelogDB.HasAnyEntry(address.Bytes())
-				logger.Info("🔍 [DEBUG-RPC] StateChangelogDB startBlock=%d, HasAnyEntry=%v for %x", startBlock, hasAny, address.Bytes())
 
 				// Case 1: targetBlock predates changelog tracking
 				if startBlock > 0 && targetBlockNumber < startBlock {
@@ -412,7 +412,6 @@ func (api *MetaAPI) resolveAccountState(ctx context.Context, address common.Addr
 
 				// Case 2: No entries at all AND targetBlock >= startBlock
 				// → Account NEVER modified in [startBlock, now] → current NOMT state is EXACT.
-				logger.Debug("📜 [RPC] Address %x has no changelog entries since tracking started (block %d). Account unmodified — current state IS exact historical state at block %d.", address, startBlock, targetBlockNumber)
 				// Fall through to NOMT trie read — this is guaranteed correct.
 			} else {
 				// Non-NOMT backends: fallback to stateRoot trie traversal (MPT supports historical queries)
@@ -443,7 +442,7 @@ func (api *MetaAPI) resolveAccountState(ctx context.Context, address common.Addr
 		return nil, err
 	}
 
-	accountStateDB := account_state_db.NewAccountStateDB(
+	accountStateDB := account_state_db.NewOffChainAccountStateDB(
 		accountStateTrie,
 		api.App.storageManager.GetStorageAccount(),
 	)

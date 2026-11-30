@@ -6,27 +6,10 @@
 #include <memory>                    // Dùng cho std::shared_ptr
 #include <array>                     // Dùng cho std::array trong getGroupHash
 #include <cstdint>                   // Dùng cho uint8_t
-#include <iomanip>                   // Dùng cho các hàm trợ giúp printHex
-#include <iostream>                  // Dùng cho các hàm trợ giúp printHex
 #include <mvm/address.h>
 #include "xapian/xapian_log.h"
 // Khai báo trước để tránh việc bao gồm toàn bộ tệp tiêu đề XapianManager ở đây
 class XapianManager;
-
-// --- Hàm trợ giúp (có thể để bên ngoài hoặc là static private) ---
-// Tiện ích để in các vùng chứa byte dưới dạng hex (hữu ích cho việc gỡ lỗi các giá trị băm)
-template <typename Container>
-void printHex(const Container &data, const std::string &label = "Hex")
-{
-    std::cerr << label << ": ";
-    for (uint8_t byte : data)
-    {
-        std::cerr << std::hex
-                  << std::setw(2) << std::setfill('0')
-                  << static_cast<int>(byte);
-    }
-    std::cerr << std::dec << std::endl; // Chuyển lại sang định dạng thập phân
-}
 
 // --- Lớp Registry ---
 class XapianRegistry

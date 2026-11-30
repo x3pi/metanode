@@ -292,61 +292,175 @@ send_stall_probe_tx() {
 # files are copied to every cluster node and world-readable-by-default on shared /tmp).
 resolve_ssh_auth() {
     local node_key="$1" node_id="$2" rpc_data="$3"
-    SSH_USER=$(echo "$rpc_data" | jq -r ".ssh[\"$node_key\"].user // \"abc\"" 2>/dev/null)
+    SSH_USER=$(echo "$rpc_data" | jq -r ".ssh[\"$node_key\"].user // empty" 2>/dev/null || true)
+    SSH_PORT=$(echo "$rpc_data" | jq -r ".ssh[\"$node_key\"].port // empty" 2>/dev/null || true)
+    SSH_CONN=$(echo "$rpc_data" | jq -r ".ssh[\"$node_key\"].connection // empty" 2>/dev/null || true)
     local key
-    key=$(echo "$rpc_data" | jq -r ".ssh[\"$node_key\"].key // empty" 2>/dev/null)
+    key=$(echo "$rpc_data" | jq -r ".ssh[\"$node_key\"].key // empty" 2>/dev/null || true)
     key="${key/#\~/$HOME}"
     SSH_OPTS="-o StrictHostKeyChecking=no"
     SSH_PASS=""
+
     if [ -n "$key" ] && [ -f "$key" ]; then
         SSH_OPTS="-i $key $SSH_OPTS"
-    else
-        SSH_PASS=$(SCRIPT_DIR="$SCRIPT_DIR" INV_PATH="$INV_PATH" TARGET_NODE_ID="$node_id" python3 -c '
-import sys, os
-script_dir = os.environ.get("SCRIPT_DIR", "")
+    elif [ "${SSH_CONN:-}" != "local" ] && [ -n "${INV_PATH:-}" ] && [ -f "$INV_PATH" ]; then
+        local inv_auth inv_user inv_port inv_conn inv_key b64_pass
+        inv_auth=$(SCRIPT_DIR="$SCRIPT_DIR" INV_PATH="$INV_PATH" TARGET_NODE_KEY="$node_key" TARGET_NODE_ID="$node_id" python3 -c '
+import base64, os, sys, yaml
+
 inv_path = os.environ.get("INV_PATH", "")
+script_dir = os.environ.get("SCRIPT_DIR", "")
+node_key = os.environ.get("TARGET_NODE_KEY", "")
 node_id_str = os.environ.get("TARGET_NODE_ID", "")
-if script_dir:
-    sys.path.insert(0, script_dir)
-    sys.path.insert(0, os.path.dirname(script_dir))
 try:
     node_id = int(node_id_str)
-    from parse_inventory import load_inventory_content, setup_yaml_vault_constructor
-    content, err, vault = load_inventory_content(inv_path)
-    if content:
-        import yaml
-        setup_yaml_vault_constructor(vault)
-        d = yaml.safe_load(content) or {}
-        mc = d.get("all", {}).get("children", {}).get("metanode_cluster", {})
-        hosts = mc.get("hosts", {}) or d.get("all", {}).get("hosts", {}) or {}
-        gv = mc.get("vars", {}) or d.get("all", {}).get("vars", {}) or {}
-        for h in hosts.values():
-            if isinstance(h, dict) and node_id in (h.get("node_ids") or []):
-                p = h.get("ansible_ssh_pass", gv.get("ansible_ssh_pass", ""))
-                if "{{ ansible_become_pass }}" in str(p) or not p:
-                    p = h.get("ansible_become_pass", gv.get("ansible_become_pass", ""))
-                if p and p != "[VAULT_ENCRYPTED]":
-                    print(p)
-                break
 except Exception:
-    pass
-' 2>/dev/null)
+    node_id = None
+
+vault = None
+vault_candidates = []
+env_vault_file = os.environ.get("ANSIBLE_VAULT_PASSWORD_FILE", "").strip()
+if env_vault_file:
+    vault_candidates.append(env_vault_file)
+vault_candidates.extend([
+    os.path.join(os.path.dirname(os.path.abspath(inv_path)), ".vault_pass"),
+    os.path.join(script_dir, "..", ".vault_pass"),
+    os.path.expanduser("~/.vault_pass"),
+])
+for vf in vault_candidates:
+    if os.path.isfile(vf):
+        try:
+            with open(vf, "rb") as f:
+                vpass = f.read().strip()
+            if vpass:
+                from ansible.parsing.vault import VaultLib, VaultSecret
+                from ansible.constants import DEFAULT_VAULT_ID_MATCH
+                vault = VaultLib([(DEFAULT_VAULT_ID_MATCH, VaultSecret(vpass))])
+                break
+        except Exception:
+            pass
+
+def vault_constructor(loader, node):
+    val = loader.construct_scalar(node)
+    if vault and "$ANSIBLE_VAULT" in val:
+        try:
+            payload = val[val.find("$ANSIBLE_VAULT"):].strip()
+            return vault.decrypt(payload.encode("utf-8")).decode("utf-8").strip()
+        except Exception:
+            return "[VAULT_ENCRYPTED]"
+    return "[VAULT_ENCRYPTED]"
+
+yaml.SafeLoader.add_constructor("!vault", vault_constructor)
+try:
+    with open(inv_path, "r", encoding="utf-8", errors="replace") as f:
+        raw_inv = f.read()
+    if raw_inv.lstrip().startswith("$ANSIBLE_VAULT"):
+        if not vault:
+            sys.exit(0)
+        raw_inv = vault.decrypt(raw_inv.strip().encode("utf-8")).decode("utf-8")
+    d = yaml.safe_load(raw_inv) or {}
+except Exception:
+    sys.exit(0)
+if not isinstance(d, dict):
+    sys.exit(0)
+
+all_blk = d.get("all") or {}
+all_vars = all_blk.get("vars") or {}
+children = all_blk.get("children") or {}
+
+matched_vars = None
+# 1. ansible_clusters schema (exec_clusters + parent_chain_nodes)
+exec_grp = children.get("exec_clusters") or {}
+exec_vars = {**all_vars, **(exec_grp.get("vars") or {})}
+for c_val in (exec_grp.get("children") or {}).values():
+    if not isinstance(c_val, dict):
+        continue
+    c_vars = {**exec_vars, **(c_val.get("vars") or {})}
+    hosts = c_val.get("hosts") or {}
+    if node_key in hosts and isinstance(hosts[node_key], dict):
+        matched_vars = {**c_vars, **hosts[node_key]}
+        break
+if matched_vars is None and node_key in (exec_grp.get("hosts") or {}):
+    matched_vars = {**exec_vars, **(exec_grp["hosts"][node_key] or {})}
+if matched_vars is None:
+    p_grp = children.get("parent_chain_nodes") or {}
+    p_vars = {**all_vars, **(p_grp.get("vars") or {})}
+    if node_key in (p_grp.get("hosts") or {}):
+        matched_vars = {**p_vars, **(p_grp["hosts"][node_key] or {})}
+
+# 2. Legacy deploy/ansible schema (metanode_cluster / all.hosts by node_ids or host key)
+if matched_vars is None:
+    mc = children.get("metanode_cluster") or {}
+    mc_vars = {**all_vars, **(mc.get("vars") or {})}
+    mc_hosts = mc.get("hosts") or all_blk.get("hosts") or {}
+    if node_key in mc_hosts and isinstance(mc_hosts[node_key], dict):
+        matched_vars = {**mc_vars, **mc_hosts[node_key]}
+    elif node_id is not None:
+        for h in mc_hosts.values():
+            if isinstance(h, dict) and node_id in (h.get("node_ids") or []):
+                matched_vars = {**mc_vars, **h}
+                break
+
+if not matched_vars:
+    sys.exit(0)
+
+u = str(matched_vars.get("ansible_user") or "abc")
+port = str(matched_vars.get("ansible_port") or 22)
+conn = str(matched_vars.get("ansible_connection") or "").strip().lower()
+k = str(matched_vars.get("ansible_ssh_private_key_file") or "").strip()
+p = matched_vars.get("ansible_ssh_pass", "")
+if "{{" in str(p) or not p:
+    p = matched_vars.get("ansible_become_pass", "")
+p_str = "" if p is None else str(p)
+if not p_str or p_str == "[VAULT_ENCRYPTED]" or "{{" in p_str or "}}" in p_str:
+    p_str = ""
+b64p = base64.b64encode(p_str.encode("utf-8")).decode("ascii")
+print(f"{u}|{port}|{conn}|{k}|{b64p}")
+' 2>/dev/null || true)
+        if [ -n "$inv_auth" ]; then
+            IFS='|' read -r inv_user inv_port inv_conn inv_key b64_pass <<< "$inv_auth"
+            [ -n "$SSH_USER" ] || SSH_USER="$inv_user"
+            [ -n "$SSH_PORT" ] || SSH_PORT="$inv_port"
+            [ -n "$SSH_CONN" ] || SSH_CONN="$inv_conn"
+            if [ -n "$inv_key" ]; then
+                inv_key="${inv_key/#\~/$HOME}"
+                if [ -f "$inv_key" ]; then
+                    SSH_OPTS="-i $inv_key $SSH_OPTS"
+                    b64_pass=""
+                fi
+            fi
+            if [ -n "$b64_pass" ]; then
+                SSH_PASS=$(printf '%s' "$b64_pass" | base64 -d 2>/dev/null || true)
+            fi
+        fi
+    fi
+
+    SSH_USER="${SSH_USER:-abc}"
+    if ! [[ "${SSH_PORT:-}" =~ ^[0-9]+$ ]]; then
+        SSH_PORT=22
     fi
 }
 
+is_target_local() {
+    local ip="$1" monitor_ip="$2" ssh_conn="${3:-}"
+    [ "$ssh_conn" = "local" ] || [ "$ip" = "$monitor_ip" ] || [ "$ip" = "127.0.0.1" ] || [ "$ip" = "localhost" ]
+}
+
 ssh_remote() {
+    local port="${SSH_PORT:-22}"
     if [ -n "$SSH_PASS" ]; then
-        sshpass -p "$SSH_PASS" ssh $SSH_OPTS "$@"
+        SSHPASS="$SSH_PASS" sshpass -e ssh $SSH_OPTS -p "$port" "$@"
     else
-        ssh $SSH_OPTS "$@"
+        ssh $SSH_OPTS -o BatchMode=yes -p "$port" "$@"
     fi
 }
 
 scp_remote() {
+    local port="${SSH_PORT:-22}"
     if [ -n "$SSH_PASS" ]; then
-        sshpass -p "$SSH_PASS" scp $SSH_OPTS "$@"
+        SSHPASS="$SSH_PASS" sshpass -e scp $SSH_OPTS -P "$port" "$@"
     else
-        scp $SSH_OPTS "$@"
+        scp $SSH_OPTS -o BatchMode=yes -P "$port" "$@"
     fi
 }
 
@@ -632,7 +746,7 @@ if [ "${1:-}" == "health" ]; then
                         
                         # ─── BƯỚC 1: PHÂN BIỆT SERVER DOWN vs REBOOT vs MAINTENANCE vs CRASH ──────────────
                         is_local=false
-                        if [ "$ip" == "$MONITOR_IP" ] || [ "$ip" == "127.0.0.1" ] || [ "$ip" == "localhost" ]; then
+                        if is_target_local "$ip" "$MONITOR_IP" "${SSH_CONN:-}"; then
                             is_local=true
                         fi
 
@@ -646,7 +760,7 @@ if [ "${1:-}" == "health" ]; then
                             if [ "$uptime_secs" -lt 120 ]; then server_rebooted=true; fi
                         else
                             # Thử SSH nhanh 3s kiểm tra máy chủ còn sống không (qua SSH Key)
-                            ssh_uptime=$(ssh_remote -o ConnectTimeout=3 "$ssh_user@$ip" "cat /proc/uptime 2>/dev/null | awk '{print int(\$1)}'" 2>/dev/null || echo "FAILED")
+                            ssh_uptime=$(ssh_remote -o ConnectTimeout=3 "$ssh_user@$ip" "cat /proc/uptime 2>/dev/null | awk '{print int(\$1)}'" </dev/null 2>/dev/null || echo "FAILED")
                             if [ "$ssh_uptime" != "FAILED" ] && [[ "$ssh_uptime" =~ ^[0-9]+$ ]]; then
                                 server_alive=true
                                 uptime_secs=$ssh_uptime
@@ -688,8 +802,8 @@ if [ "${1:-}" == "health" ]; then
                                 journalctl -b -1 -e -n 100 --no-pager > "$reboot_dir/journal_previous_boot.log" 2>/dev/null || true
                                 dmesg -T 2>/dev/null | grep -iE 'oom|panic|killed|segfault|error' | tail -n 50 > "$reboot_dir/dmesg_errors.log" 2>/dev/null || true
                             else
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -b -1 -e -n 100 --no-pager" > "$reboot_dir/journal_previous_boot.log" 2>/dev/null || true
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "dmesg -T | grep -iE 'oom|panic|killed|segfault|error' | tail -n 50" > "$reboot_dir/dmesg_errors.log" 2>/dev/null || true
+                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -b -1 -e -n 100 --no-pager" </dev/null > "$reboot_dir/journal_previous_boot.log" 2>/dev/null || true
+                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "dmesg -T | grep -iE 'oom|panic|killed|segfault|error' | tail -n 50" </dev/null > "$reboot_dir/dmesg_errors.log" 2>/dev/null || true
                             fi
 
                             # Xóa bớt backup cũ
@@ -726,13 +840,26 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
                             # Kiểm tra xem service có bị dừng chủ động (inactive/deactivating do test hoặc bảo trì) không
                             exec_status="unknown"
                             cons_status="unknown"
+                            svc_unit=$(echo "$RPC_CONFIG_DATA" | jq -r ".services[\"$node_key\"] // empty" 2>/dev/null || true)
 
-                            if [ "$is_local" == "true" ]; then
-                                exec_status=$(systemctl is-active "metanode-execution-$node_id" 2>/dev/null || echo "unknown")
-                                cons_status=$(systemctl is-active "metanode-consensus-$node_id" 2>/dev/null || echo "unknown")
+                            if [ -n "$svc_unit" ]; then
+                                if [ "$is_local" == "true" ]; then
+                                    exec_status=$(systemctl is-active "$svc_unit" 2>/dev/null || true)
+                                else
+                                    exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active '$svc_unit' 2>/dev/null || true" </dev/null)
+                                fi
+                                exec_status="${exec_status:-unknown}"
+                                cons_status="N/A (single unit)"
+                            elif [ "$is_local" == "true" ]; then
+                                exec_status=$(systemctl is-active "metanode-execution-$node_id" 2>/dev/null || true)
+                                cons_status=$(systemctl is-active "metanode-consensus-$node_id" 2>/dev/null || true)
+                                exec_status="${exec_status:-unknown}"
+                                cons_status="${cons_status:-unknown}"
                             else
-                                exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-execution-$node_id 2>/dev/null || echo 'unknown'")
-                                cons_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-consensus-$node_id 2>/dev/null || echo 'unknown'")
+                                exec_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-execution-$node_id 2>/dev/null || true" </dev/null)
+                                cons_status=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "systemctl is-active metanode-consensus-$node_id 2>/dev/null || true" </dev/null)
+                                exec_status="${exec_status:-unknown}"
+                                cons_status="${cons_status:-unknown}"
                             fi
 
                             if [ "$exec_status" == "inactive" ] || [ "$exec_status" == "deactivating" ]; then
@@ -748,8 +875,12 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
 
                             if [ "$is_local" == "true" ]; then
                                 # Kéo nhật ký journalctl mới nhất
-                                journalctl -u "metanode-execution-$node_id" -n 500 --no-pager > "$crash_dir/journal_execution.log" 2>/dev/null || true
-                                journalctl -u "metanode-consensus-$node_id" -n 500 --no-pager > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                if [ -n "$svc_unit" ]; then
+                                    journalctl -u "$svc_unit" -n 500 --no-pager > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                else
+                                    journalctl -u "metanode-execution-$node_id" -n 500 --no-pager > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                    journalctl -u "metanode-consensus-$node_id" -n 500 --no-pager > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                fi
                                 
                                 # Kéo panic dump nếu có
                                 cp /opt/metanode/node-$node_id/logs/execution/panic.log "$crash_dir/" 2>/dev/null || true
@@ -771,27 +902,31 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
                                 cp /opt/metanode/node-$node_id/logs/consensus/*.log "$crash_dir/consensus/" 2>/dev/null || true
                             else
                                 # Kéo nhật ký journalctl mới nhất
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-execution-$node_id -n 500 --no-pager" > "$crash_dir/journal_execution.log" 2>/dev/null || true
-                                ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-consensus-$node_id -n 500 --no-pager" > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                if [ -n "$svc_unit" ]; then
+                                    ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u '$svc_unit' -n 500 --no-pager" </dev/null > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                else
+                                    ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-execution-$node_id -n 500 --no-pager" </dev/null > "$crash_dir/journal_execution.log" 2>/dev/null || true
+                                    ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "journalctl -u metanode-consensus-$node_id -n 500 --no-pager" </dev/null > "$crash_dir/journal_consensus.log" 2>/dev/null || true
+                                fi
                                 
                                 # Kéo panic dump nếu có
-                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/panic.log" "$crash_dir/" 2>/dev/null || true
+                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/panic.log" "$crash_dir/" </dev/null 2>/dev/null || true
                                 
                                 # Kéo thư mục log execution ngày mới nhất
                                 mkdir -p "$crash_dir/execution"
-                                latest_exec_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/execution/20* 2>/dev/null | head -n 1" 2>/dev/null || true)
+                                latest_exec_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/execution/20* 2>/dev/null | head -n 1" </dev/null 2>/dev/null || true)
                                 if [ -n "$latest_exec_date_dir" ]; then
-                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_exec_date_dir" "$crash_dir/execution/" 2>/dev/null || true
+                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_exec_date_dir" "$crash_dir/execution/" </dev/null 2>/dev/null || true
                                 fi
-                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/*.log" "$crash_dir/execution/" 2>/dev/null || true
+                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/execution/*.log" "$crash_dir/execution/" </dev/null 2>/dev/null || true
                                 
                                 # Kéo thư mục log consensus ngày mới nhất
                                 mkdir -p "$crash_dir/consensus"
-                                latest_cons_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/consensus/20* 2>/dev/null | head -n 1" 2>/dev/null || true)
+                                latest_cons_date_dir=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ls -dt /opt/metanode/node-$node_id/logs/consensus/20* 2>/dev/null | head -n 1" </dev/null 2>/dev/null || true)
                                 if [ -n "$latest_cons_date_dir" ]; then
-                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_cons_date_dir" "$crash_dir/consensus/" 2>/dev/null || true
+                                    scp_remote -r -o ConnectTimeout=5 "$ssh_user@$ip:$latest_cons_date_dir" "$crash_dir/consensus/" </dev/null 2>/dev/null || true
                                 fi
-                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/consensus/*.log" "$crash_dir/consensus/" 2>/dev/null || true
+                                scp_remote -o ConnectTimeout=5 "$ssh_user@$ip:/opt/metanode/node-$node_id/logs/consensus/*.log" "$crash_dir/consensus/" </dev/null 2>/dev/null || true
                             fi
 
                             # Xóa bớt các thư mục backup cũ, chỉ giữ lại 5 bản mới nhất
@@ -837,8 +972,9 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
                     # phần kéo log crash phía trên đã dùng; Rust log [RUST] đi qua cùng logger
                     # này, KHÔNG PHẢI file phẳng logs/execution/execution.log).
                     ip_for_halt_check=$(echo "$node_url" | awk -F/ '{print $3}' | awk -F: '{print $1}')
+                    resolve_ssh_auth "$node_key" "$node_id" "$RPC_CONFIG_DATA"
                     is_local_for_halt_check=false
-                    if [ "$ip_for_halt_check" == "$MONITOR_IP" ] || [ "$ip_for_halt_check" == "127.0.0.1" ] || [ "$ip_for_halt_check" == "localhost" ]; then
+                    if is_target_local "$ip_for_halt_check" "$MONITOR_IP" "${SSH_CONN:-}"; then
                         is_local_for_halt_check=true
                     fi
                     halt_log_line=""
@@ -848,8 +984,7 @@ Khởi động lại riêng node <code>${node_key}</code> (giữ nguyên Data):
                             halt_log_line=$(tail -c 200000 "$latest_exec_date_dir_for_halt/execution.log" 2>/dev/null | grep "CONSENSUS-HALT-SUSPECTED-DIVERGENCE" | tail -n 1 || true)
                         fi
                     else
-                        resolve_ssh_auth "$node_key" "$node_id" "$RPC_CONFIG_DATA"
-                        halt_log_line=$(ssh_remote -o ConnectTimeout=5 "$SSH_USER@$ip_for_halt_check" "d=\$(ls -dt /opt/metanode/node-${node_id}/logs/execution/20* 2>/dev/null | head -n 1); [ -n \"\$d\" ] && tail -c 200000 \"\$d/execution.log\" 2>/dev/null | grep 'CONSENSUS-HALT-SUSPECTED-DIVERGENCE' | tail -n 1" 2>/dev/null || true)
+                        halt_log_line=$(ssh_remote -o ConnectTimeout=5 "$SSH_USER@$ip_for_halt_check" "d=\$(ls -dt /opt/metanode/node-${node_id}/logs/execution/20* 2>/dev/null | head -n 1); [ -n \"\$d\" ] && tail -c 200000 \"\$d/execution.log\" 2>/dev/null | grep 'CONSENSUS-HALT-SUSPECTED-DIVERGENCE' | tail -n 1" </dev/null 2>/dev/null || true)
                     fi
                     if [ -n "$halt_log_line" ] && [ "${consensus_halt_alerted[$node_key]:-0}" == "0" ]; then
                         consensus_halt_alerted[$node_key]=1
@@ -901,8 +1036,8 @@ giấu một phân nhánh (fork) thật đang tồn tại trên đĩa.
                             tx_lost_recovered_line=$(tail -c 200000 "$latest_exec_date_dir_for_halt/execution.log" 2>/dev/null | grep "CONSENSUS-HALT-TX-PAYLOAD-LOST-RECOVERED" | tail -n 1 || true)
                         fi
                     else
-                        tx_lost_log_line=$(ssh_remote -o ConnectTimeout=5 "$SSH_USER@$ip_for_halt_check" "d=\$(ls -dt /opt/metanode/node-${node_id}/logs/execution/20* 2>/dev/null | head -n 1); [ -n \"\$d\" ] && tail -c 200000 \"\$d/execution.log\" 2>/dev/null | grep 'CONSENSUS-HALT-TX-PAYLOAD-LOST\]' | tail -n 1" 2>/dev/null || true)
-                        tx_lost_recovered_line=$(ssh_remote -o ConnectTimeout=5 "$SSH_USER@$ip_for_halt_check" "d=\$(ls -dt /opt/metanode/node-${node_id}/logs/execution/20* 2>/dev/null | head -n 1); [ -n \"\$d\" ] && tail -c 200000 \"\$d/execution.log\" 2>/dev/null | grep 'CONSENSUS-HALT-TX-PAYLOAD-LOST-RECOVERED' | tail -n 1" 2>/dev/null || true)
+                        tx_lost_log_line=$(ssh_remote -o ConnectTimeout=5 "$SSH_USER@$ip_for_halt_check" "d=\$(ls -dt /opt/metanode/node-${node_id}/logs/execution/20* 2>/dev/null | head -n 1); [ -n \"\$d\" ] && tail -c 200000 \"\$d/execution.log\" 2>/dev/null | grep 'CONSENSUS-HALT-TX-PAYLOAD-LOST\]' | tail -n 1" </dev/null 2>/dev/null || true)
+                        tx_lost_recovered_line=$(ssh_remote -o ConnectTimeout=5 "$SSH_USER@$ip_for_halt_check" "d=\$(ls -dt /opt/metanode/node-${node_id}/logs/execution/20* 2>/dev/null | head -n 1); [ -n \"\$d\" ] && tail -c 200000 \"\$d/execution.log\" 2>/dev/null | grep 'CONSENSUS-HALT-TX-PAYLOAD-LOST-RECOVERED' | tail -n 1" </dev/null 2>/dev/null || true)
                     fi
                     if [ -n "$tx_lost_log_line" ] && [ "${tx_payload_lost_alerted[$node_key]:-0}" == "0" ]; then
                         tx_payload_lost_alerted[$node_key]=1
@@ -1157,11 +1292,156 @@ Hệ thống phát hiện kẹt vòng lặp Consensus. Đang tự động kích 
     exit 0
 fi
 
-# ─── WORKER 2: RESOURCE MONITOR (Kiểm tra RAM/CPU/Disk) ──────────────────────
+# ─── WORKER 2: RESOURCE MONITOR (Kiểm tra RAM/Cgroup MemoryMax/CPU/Disk) ──────
 if [ "${1:-}" == "resources" ]; then
     echo "Starting resource monitor loop..."
     declare -A alert_history
-    
+
+    RAM_LIMIT="${RAM_LIMIT:-90}"
+    CGROUP_RAM_LIMIT="${CGROUP_RAM_LIMIT:-90}"
+    CPU_LIMIT="${CPU_LIMIT:-97}"
+    DISK_LIMIT="${DISK_LIMIT:-95}"
+    RESOURCE_CHECK_INTERVAL_SEC="${RESOURCE_CHECK_INTERVAL_SEC:-60}"
+    RESOURCE_ALERT_COOLDOWN_SEC="${RESOURCE_ALERT_COOLDOWN_SEC:-1800}"
+
+    RESOURCE_PROBE_SCRIPT='
+svc_unit="$1"
+fallback_limit="$2"
+node_key="$3"
+node_id="$4"
+
+read -r ram_total_mb ram_used_mb < <(free -m 2>/dev/null | awk '\''NR==2{print $2, $3}'\'')
+ram_pct=0
+if [[ "${ram_total_mb:-0}" =~ ^[0-9]+$ ]] && [ "${ram_total_mb:-0}" -gt 0 ] && [[ "${ram_used_mb:-0}" =~ ^[0-9]+$ ]]; then
+    ram_pct=$(( ram_used_mb * 100 / ram_total_mb ))
+else
+    ram_total_mb=0
+    ram_used_mb=0
+fi
+
+cpu_pct=$(top -bn1 2>/dev/null | awk -F"," '\''/Cpu\(s\)/{for(i=1;i<=NF;i++) if($i ~ /id/){gsub(/[^0-9.]/,"",$i); printf "%.0f", 100-$i; exit}}'\'')
+[[ "${cpu_pct:-}" =~ ^[0-9]+$ ]] || cpu_pct=0
+
+disk_pct=$(df -h / 2>/dev/null | awk '\''NR==2 {print $5}'\'' | tr -d '\''%'\'')
+[[ "${disk_pct:-}" =~ ^[0-9]+$ ]] || disk_pct=0
+
+if [ -z "$svc_unit" ] && command -v systemctl >/dev/null 2>&1; then
+    for cand in "metanode-${node_key}.service" "metanode-execution-${node_id}.service"; do
+        st=$(systemctl show "$cand" -p LoadState --value 2>/dev/null || echo "")
+        if [ "$st" = "loaded" ]; then
+            svc_unit="$cand"
+            break
+        fi
+    done
+fi
+
+cg_pct=0
+cg_used_mb=0
+cg_total_mb=0
+cg_max_mb=0
+cg_source="none"
+mem_real_bytes=0
+mem_cur_bytes=0
+mem_max_bytes=0
+
+if [ -n "$svc_unit" ] && command -v systemctl >/dev/null 2>&1; then
+    mem_cur=""
+    mem_max=""
+    main_pid=""
+    cg_path=""
+    while IFS="=" read -r k v; do
+        case "$k" in
+            MemoryCurrent) mem_cur="$v" ;;
+            MemoryMax) mem_max="$v" ;;
+            MainPID) main_pid="$v" ;;
+            ControlGroup) cg_path="$v" ;;
+        esac
+    done < <(systemctl show "$svc_unit" -p MemoryCurrent -p MemoryMax -p MainPID -p ControlGroup 2>/dev/null || true)
+
+    if [[ "$mem_cur" =~ ^[0-9]+$ ]] && [ "$mem_cur" != "18446744073709551615" ] && [ "$mem_cur" -gt 0 ]; then
+        mem_cur_bytes="$mem_cur"
+    fi
+
+    # Real non-reclaimable cgroup RAM: anon + shmem + kernel - slab_reclaimable (kernel already includes slab on cgroup v2 >= 5.18)
+    if [ -n "$cg_path" ] && [ -f "/sys/fs/cgroup${cg_path}/memory.stat" ]; then
+        stat_real=$(awk '\''
+            $1 == "anon" { anon = $2 }
+            $1 == "shmem" { shmem = $2 }
+            $1 == "kernel" { has_k = 1; kernel = $2 }
+            $1 == "kernel_stack" { kstack = $2 }
+            $1 == "pagetables" { pt = $2 }
+            $1 == "percpu" { percpu = $2 }
+            $1 == "sock" { sock = $2 }
+            $1 == "slab_reclaimable" { slab_r = $2 }
+            $1 == "slab_unreclaimable" { slab_u = $2 }
+            END {
+                if (has_k) {
+                    r = anon + shmem + kernel - slab_r
+                } else {
+                    r = anon + shmem + kstack + pt + percpu + sock + slab_u
+                }
+                if (r < 0) r = 0
+                printf "%.0f", r
+            }
+        '\'' "/sys/fs/cgroup${cg_path}/memory.stat" 2>/dev/null || echo "0")
+        if [[ "$stat_real" =~ ^[0-9]+$ ]] && [ "$stat_real" -gt 0 ]; then
+            mem_real_bytes="$stat_real"
+            cg_source="cgroup_real"
+        fi
+    fi
+
+    if [ "$mem_real_bytes" -eq 0 ] && [[ "$main_pid" =~ ^[0-9]+$ ]] && [ "$main_pid" -gt 0 ]; then
+        rss_kb=$(ps -o rss= -p "$main_pid" 2>/dev/null | awk '\''{print $1}'\'')
+        if [[ "$rss_kb" =~ ^[0-9]+$ ]] && [ "$rss_kb" -gt 0 ]; then
+            mem_real_bytes=$(( rss_kb * 1024 ))
+            cg_source="rss"
+        fi
+    fi
+
+    if [ "$mem_real_bytes" -eq 0 ] && [ "$mem_cur_bytes" -gt 0 ]; then
+        mem_real_bytes="$mem_cur_bytes"
+        cg_source="cgroup_total"
+    fi
+
+    if [[ "$mem_max" =~ ^[0-9]+$ ]] && [ "$mem_max" != "18446744073709551615" ] && [ "$mem_max" -gt 0 ]; then
+        mem_max_bytes="$mem_max"
+    elif [ -n "$fallback_limit" ]; then
+        case "$fallback_limit" in
+            *[Gg])
+                num=${fallback_limit%[Gg]}
+                [[ "$num" =~ ^[0-9]+$ ]] && mem_max_bytes=$(( num * 1024 * 1024 * 1024 ))
+                ;;
+            *[Mm])
+                num=${fallback_limit%[Mm]}
+                [[ "$num" =~ ^[0-9]+$ ]] && mem_max_bytes=$(( num * 1024 * 1024 ))
+                ;;
+            *[Kk])
+                num=${fallback_limit%[Kk]}
+                [[ "$num" =~ ^[0-9]+$ ]] && mem_max_bytes=$(( num * 1024 ))
+                ;;
+            *)
+                [[ "$fallback_limit" =~ ^[0-9]+$ ]] && mem_max_bytes="$fallback_limit"
+                ;;
+        esac
+    fi
+
+    if [ "$mem_real_bytes" -gt 0 ]; then
+        cg_used_mb=$(( (mem_real_bytes + 524288) / 1048576 ))
+    fi
+    if [ "$mem_cur_bytes" -gt 0 ]; then
+        cg_total_mb=$(( (mem_cur_bytes + 524288) / 1048576 ))
+    fi
+    if [ "$mem_max_bytes" -gt 0 ]; then
+        cg_max_mb=$(( (mem_max_bytes + 524288) / 1048576 ))
+        if [ "$mem_real_bytes" -gt 0 ]; then
+            cg_pct=$(( mem_real_bytes * 100 / mem_max_bytes ))
+        fi
+    fi
+fi
+
+echo "${ram_pct} ${ram_used_mb} ${ram_total_mb} ${cpu_pct} ${disk_pct} ${cg_pct} ${cg_used_mb} ${cg_total_mb} ${cg_max_mb} ${cg_source} ${svc_unit:-none}"
+'
+
     MONITOR_IP=$(detect_server_ip)
 
     while true; do
@@ -1179,7 +1459,7 @@ if [ "${1:-}" == "resources" ]; then
                 chmod 0600 "$RPC_JSON_PATH" 2>/dev/null || true
             fi
         fi
-        
+
         if [ -f "$RPC_JSON_PATH" ]; then
             RPC_CONFIG_DATA=$(cat "$RPC_JSON_PATH" 2>/dev/null || echo "{}")
             while read -r node_key node_url; do
@@ -1193,40 +1473,52 @@ if [ "${1:-}" == "resources" ]; then
                 fi
                 resolve_ssh_auth "$node_key" "$node_id" "$RPC_CONFIG_DATA"
                 ssh_user="$SSH_USER"
-                
-                is_local=false
-                if [ "$ip" == "$MONITOR_IP" ] || [ "$ip" == "127.0.0.1" ] || [ "$ip" == "localhost" ]; then
-                    is_local=true
-                fi
+                svc_unit=$(echo "$RPC_CONFIG_DATA" | jq -r ".services[\"$node_key\"] // empty" 2>/dev/null || true)
+                fallback_limit=$(echo "$RPC_CONFIG_DATA" | jq -r ".memory_limits[\"$node_key\"] // empty" 2>/dev/null || true)
 
-                if [ "$is_local" == "true" ]; then
-                    ram_usage=$(free -m 2>/dev/null | awk 'NR==2{printf "%.0f", $3*100/$2 }')
-                    cpu_usage=$(top -bn1 2>/dev/null | grep 'Cpu(s)' | awk '{print 100 - $8}' | cut -d. -f1)
-                    disk_usage=$(df -h / 2>/dev/null | awk 'NR==2 {print $5}' | sed 's/%//')
+                if is_target_local "$ip" "$MONITOR_IP" "${SSH_CONN:-}"; then
+                    metrics=$(bash -s -- "$svc_unit" "$fallback_limit" "$node_key" "$node_id" <<< "$RESOURCE_PROBE_SCRIPT" 2>/dev/null || true)
                 else
-                    metrics=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "ram=\$(free -m | awk 'NR==2{printf \"%.0f\", \$3*100/\$2 }'); cpu=\$(top -bn1 | grep 'Cpu(s)' | awk '{print 100 - \$8}' | cut -d. -f1); disk=\$(df -h / | awk 'NR==2 {print \$5}' | sed 's/%//'); echo \"\$ram \$cpu \$disk\"" 2>/dev/null || true)
-                    ram_usage=$(echo "$metrics" | awk '{print $1}')
-                    cpu_usage=$(echo "$metrics" | awk '{print $2}')
-                    disk_usage=$(echo "$metrics" | awk '{print $3}')
+                    metrics=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "bash -s -- $(printf '%q %q %q %q' "$svc_unit" "$fallback_limit" "$node_key" "$node_id")" <<< "$RESOURCE_PROBE_SCRIPT" 2>/dev/null || true)
                 fi
 
-                RAM_LIMIT=95
-                CPU_LIMIT=97
-                DISK_LIMIT=95
+                read -r ram_usage ram_used_mb ram_total_mb cpu_usage disk_usage cg_pct cg_used_mb cg_total_mb cg_max_mb cg_source resolved_svc <<< "$metrics"
 
-                if [[ -n "$ram_usage" ]] && [[ -n "$cpu_usage" ]] && [[ -n "$disk_usage" ]]; then
-                    if [[ "$ram_usage" -ge "$RAM_LIMIT" ]] || [[ "$cpu_usage" -ge "$CPU_LIMIT" ]] || [[ "$disk_usage" -ge "$DISK_LIMIT" ]]; then
+                if [[ "${ram_usage:-}" =~ ^[0-9]+$ ]] && [[ "${cpu_usage:-}" =~ ^[0-9]+$ ]] && [[ "${disk_usage:-}" =~ ^[0-9]+$ ]]; then
+                    cgroup_over=false
+                    if [[ "${cg_max_mb:-0}" =~ ^[0-9]+$ ]] && [ "${cg_max_mb:-0}" -gt 0 ] && [ "${cg_pct:-0}" -ge "$CGROUP_RAM_LIMIT" ]; then
+                        cgroup_over=true
+                    fi
+
+                    if [ "$cgroup_over" = "true" ] || [ "$ram_usage" -ge "$RAM_LIMIT" ] || [ "$cpu_usage" -ge "$CPU_LIMIT" ] || [ "$disk_usage" -ge "$DISK_LIMIT" ]; then
                         current_time=$(date +%s)
                         last_alert=${alert_history[$node_key]:-0}
                         time_diff=$((current_time - last_alert))
-                        
-                        if [ "$time_diff" -ge 1800 ]; then
+
+                        if [ "$time_diff" -ge "$RESOURCE_ALERT_COOLDOWN_SEC" ]; then
                             alert_history[$node_key]=$current_time
-                            send_tele "🚨 <b>[CẢNH BÁO: TÀI NGUYÊN QUÁ TẢI]</b> 🚨
+                            node_ram_line=""
+                            cache_note=""
+                            if [ "${cg_total_mb:-0}" -gt 0 ]; then
+                                cache_note="; tổng cgroup gồm cache: ${cg_total_mb}MB"
+                            fi
+                            alert_title="🚨 <b>[CẢNH BÁO: TÀI NGUYÊN QUÁ TẢI]</b> 🚨"
+                            if [ "${cg_max_mb:-0}" -gt 0 ]; then
+                                node_ram_line="
+   • <b>RAM thật Node (<code>${resolved_svc}</code>):</b> <b>${cg_pct}%</b> (${cg_used_mb}MB / ${cg_max_mb}MB, ngưỡng: ${CGROUP_RAM_LIMIT}%${cache_note})"
+                                if [ "$cgroup_over" = "true" ]; then
+                                    alert_title="🚨 <b>[CẢNH BÁO RAM NODE SẮP CHẠM NGƯỠNG OOM]</b> 🚨"
+                                fi
+                            elif [ "${cg_used_mb:-0}" -gt 0 ]; then
+                                node_ram_line="
+   • <b>RAM thật Node (<code>${resolved_svc}</code>):</b> ${cg_used_mb}MB (không đặt MemoryMax${cache_note})"
+                            fi
+
+                            send_tele "${alert_title}
 ────────────────────────
 🎯 <b>MÁY BỊ QUÁ TẢI (Target Server):</b>
-   • <b>IP:</b> <code>${ip}</code> (Node: <code>${node_key}</code>)
-   • <b>RAM:</b> ${ram_usage}% (ngưỡng: ${RAM_LIMIT}%)
+   • <b>IP:</b> <code>${ip}</code> (Node: <code>${node_key}</code>)${node_ram_line}
+   • <b>RAM Máy chủ:</b> ${ram_usage}% (${ram_used_mb}MB / ${ram_total_mb}MB, ngưỡng: ${RAM_LIMIT}%)
    • <b>CPU:</b> ${cpu_usage}% (ngưỡng: ${CPU_LIMIT}%)
    • <b>Ổ đĩa (Disk):</b> ${disk_usage}% (ngưỡng: ${DISK_LIMIT}%)
 
@@ -1242,7 +1534,7 @@ if [ "${1:-}" == "resources" ]; then
                 fi
             done < <(jq -r '.nodes | to_entries[] | "\(.key) \(.value)"' "$RPC_JSON_PATH" 2>/dev/null || true)
         fi
-        sleep 300 # Check every 5 minutes
+        sleep "$RESOURCE_CHECK_INTERVAL_SEC"
     done
     exit 0
 fi

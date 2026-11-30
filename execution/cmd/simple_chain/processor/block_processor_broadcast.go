@@ -68,12 +68,7 @@ func (bp *BlockProcessor) broadcastEventsOnly(lastBlock types.Block, allEventLog
 	if len(allEventLogs) > 0 {
 		mapEventLogs := smart_contract_db.GroupEventLogsByAddress(allEventLogs)
 		go bp.BroadCastEventLogs(mapEventLogs)
-	} else {
-		logger.Debug("broadcastEventsOnly: no event logs to broadcast",
-			"blockNumber", lastBlock.Header().BlockNumber())
 	}
-	logger.Debug("broadcastEventsOnly: completed (receipts will be broadcast by child nodes)",
-		"blockNumber", lastBlock.Header().BlockNumber())
 }
 
 // broadcastEventsAndReceipts broadcasts both events and receipts
@@ -106,9 +101,6 @@ func (bp *BlockProcessor) broadcastEventsAndReceipts(lastBlock types.Block, allR
 			allEthEventLogs = append(allEthEventLogs, evL)
 		}
 	}
-	logger.Info("broadcastEventsAndReceipts: converted event logs",
-		"blockNumber", lastBlock.Header().BlockNumber(),
-		"ethEventLogs", len(allEthEventLogs))
 	// Check context before sending
 	select {
 	case <-ctx.Done():
@@ -135,9 +127,6 @@ func (bp *BlockProcessor) broadcastEventsAndReceipts(lastBlock types.Block, allR
 	if len(allEventLogs) > 0 {
 		mapEventLogs := smart_contract_db.GroupEventLogsByAddress(allEventLogs)
 		go bp.BroadCastEventLogs(mapEventLogs)
-	} else {
-		logger.Debug("broadcastEventsAndReceipts: no event logs to broadcast",
-			"blockNumber", lastBlock.Header().BlockNumber())
 	}
 }
 
@@ -309,8 +298,10 @@ func (bp *BlockProcessor) BroadCastReceipts(receipts []types.Receipt) {
 
 	// NOTE: All sends are fire-and-forget goroutines — we do NOT wg.Wait() here.
 	// This keeps BroadCastReceipts non-blocking so the block processor can continue immediately.
-	logger.Info("✅ [RECEIPT BROADCAST] BroadCastReceipts: total=%d, processed=%d, skipped=%d, txHash_delivered=%d, to_err=%d",
-		len(receipts), processedCount, skippedCount, txHashDeliveredCount, toErrCount)
+	if toErrCount > 0 {
+		logger.Warn("⚠️  [RECEIPT BROADCAST] BroadCastReceipts: total=%d, processed=%d, skipped=%d, txHash_delivered=%d, to_err=%d",
+			len(receipts), processedCount, skippedCount, txHashDeliveredCount, toErrCount)
+	}
 }
 
 // BroadCastEventLogs broadcasts event logs to subscribers

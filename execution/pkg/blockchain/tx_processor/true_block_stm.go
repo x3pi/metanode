@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
-	runtime_debug "runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -175,13 +174,6 @@ func (stm *TrueBlockSTM) Process(
 		return stm.txs, nil, nil, nil
 	}
 
-	var startGC runtime_debug.GCStats
-	runtime_debug.ReadGCStats(&startGC)
-	var startMem runtime.MemStats
-	runtime.ReadMemStats(&startMem)
-
-	logger.Info("🚀 [BLOCK-STM] Khởi chạy %d TXs trên True MVCC Engine", numTxs)
-
 	isBarrierTx := make([]bool, numTxs)
 	for i, tx := range stm.txs {
 		to := tx.ToAddress()
@@ -223,15 +215,9 @@ func (stm *TrueBlockSTM) Process(
 		segStart = i + 1
 	}
 
-	var endGC runtime_debug.GCStats
-	runtime_debug.ReadGCStats(&endGC)
-	var endMem runtime.MemStats
-	runtime.ReadMemStats(&endMem)
-	gcCount := endGC.NumGC - startGC.NumGC
-	gcPause := endGC.PauseTotal - startGC.PauseTotal
-
-	logger.Info("✅ [BLOCK-STM] Hoàn tất %d TXs, tiến hành Commit State DB | 📊 Đụng độ (Abort/Retry): %d lần | 🧹 GC Runs: %d, GC Pause: %v, HeapAlloc: %dMB -> %dMB, GCCPU: %.2f%%",
-		numTxs, atomic.LoadInt32(&stm.abortCount), gcCount, gcPause, startMem.HeapAlloc/(1024*1024), endMem.HeapAlloc/(1024*1024), endMem.GCCPUFraction*100)
+	if aborts := atomic.LoadInt32(&stm.abortCount); aborts > 0 {
+		logger.Warn("⚠️  [BLOCK-STM] Contention: txs=%d aborts=%d", numTxs, aborts)
+	}
 	stm.commitToBase(chainState)
 
 	// Collect receipts and results, calculate Total Gas Fee
@@ -253,7 +239,6 @@ func (stm *TrueBlockSTM) Process(
 		RewardBlockLeader(chainState, leaderAddr, totalGasFee, chainState.GetAccountStateDB().AddBalance)
 	}
 
-	logger.Info("✅ [BLOCK-STM] Hoàn tất Commit 100%% Deterministic, TotalGasFee: %v, Leader: %v", totalGasFee, leaderAddr.Hex())
 	return stm.txs, stm.receipts, stm.scResults, stm.mvmIdMap
 }
 

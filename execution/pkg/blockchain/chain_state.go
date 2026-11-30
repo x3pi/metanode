@@ -222,7 +222,12 @@ func NewChainStateWithGenesis(
 		}
 	}
 
-	asDB := account_state_db.NewAccountStateDB(accountStateTrie, accountStorage)
+	var asDB *account_state_db.AccountStateDB
+	if backupPath == "skip_epoch_data" {
+		asDB = account_state_db.NewOffChainAccountStateDB(accountStateTrie, accountStorage)
+	} else {
+		asDB = account_state_db.NewAccountStateDB(accountStateTrie, accountStorage)
+	}
 
 	stakeStateDB := stake_state_db.NewStakeStateDB(stakeStateTrie, stakeStorage)
 

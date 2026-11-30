@@ -24,6 +24,7 @@ import (
 	mt_filters "github.com/meta-node-blockchain/meta-node/pkg/filters"
 	"github.com/meta-node-blockchain/meta-node/pkg/grouptxns"
 	"github.com/meta-node-blockchain/meta-node/pkg/logger"
+	"github.com/meta-node-blockchain/meta-node/pkg/mvm"
 	"github.com/meta-node-blockchain/meta-node/pkg/rollup/raftfeed"
 	"github.com/meta-node-blockchain/meta-node/pkg/storage"
 	"github.com/meta-node-blockchain/meta-node/pkg/transaction"
@@ -1015,9 +1016,14 @@ func (vp *TxValidatorPool) ProcessTransactions(txs []types.Transaction, blockTim
 		rootSpan = nil
 	}
 
+	activeEthCallBefore := mvm.ActiveOffChainExecutions()
 	waitLockStart := time.Now()
 	vp.blockProcessingLock.Lock()
 	lockWaitDuration := time.Since(waitLockStart)
+	if lockWaitDuration > 50*time.Millisecond {
+		logger.Warn("⏱️  [BLOCK-LOCK-WAIT] Block #%d waited %v for blockProcessingLock (activeEthCallBefore=%d)",
+			blockNum, lockWaitDuration.Round(time.Millisecond), activeEthCallBefore)
+	}
 
 	startExecution := time.Now()
 
@@ -1301,8 +1307,6 @@ func (vp *TxValidatorPool) ProcessTransactionsInPoolSub(setEmptyBlock bool, maxD
 				f.Close()
 			}
 		}
-
-		logger.Info("🔍 [DEBUG] ProcessPoolSub: allTxs=%d, validTxs=%d, futureTxs=%d", len(allTxs), len(validTxs), len(futureTxs))
 
 		txs = validTxs
 	}

@@ -57,7 +57,7 @@ jobs:
           path: |
             execution/pkg/mvm/c_mvm/build
             execution/pkg/mvm/linker/build
-          key: ${{ runner.os }}-mvm-cpp-${{ hashFiles('execution/pkg/mvm/**/*.cpp', 'execution/pkg/mvm/**/*.h', 'execution/pkg/mvm/**/CMakeLists.txt') }}
+          key: ${{ runner.os }}-mvm-cpp-${{ hashFiles('execution/pkg/mvm/**/*.cpp', 'execution/pkg/mvm/**/*.h', 'execution/pkg/mvm/**/*.hpp', 'execution/pkg/mvm/**/CMakeLists.txt') }}
           restore-keys: |
             ${{ runner.os }}-mvm-cpp-
 

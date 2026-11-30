@@ -206,16 +206,7 @@ for cid, c_data in sorted(info.get("clusters", {}).items()):
         active_replicas[r_k] = r_v
     if not active_replicas:
         continue
-    c_nodes = {r_k: r_v["rpc_url"] for r_k, r_v in active_replicas.items()}
-    c_content = {
-        "nodes": c_nodes,
-        "rpc_nodes": c_nodes,
-        "ws_nodes": {r_k: r_v["ws_url"] for r_k, r_v in active_replicas.items()},
-        "tcp_nodes": {r_k: f"{r_v['ip']}:{r_v['p2p_port']}" for r_k, r_v in active_replicas.items()},
-        "raft_nodes": {r_k: f"{r_v['ip']}:{r_v['raft_port']}" for r_k, r_v in active_replicas.items()},
-        "chain_id": c_data.get("chain_id", 991),
-        "cluster_name": c_name,
-    }
+    c_content = pi.build_cluster_rpc_config(c_data, active_replicas=active_replicas, default_name=c_name)
     write_atomic_json(os.path.join(state_dir, f"rpc_nodes.{c_name}.json"), c_content)
     # Also ensure /tmp/rpc_nodes.<c_name>.json exists for external status tools without deleting other inventories
     write_atomic_json(f"/tmp/rpc_nodes.{c_name}.json", c_content)

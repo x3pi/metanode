@@ -67,13 +67,7 @@ std::shared_mutex State::instances_mutex;
 
 void State::clearAllInstances() {
   std::unique_lock<std::shared_mutex> write_lock(instances_mutex);
-  std::cerr << "[State] Clearing all " << instances.size()
-            << " cached State instances (sync→validator transition)"
-            << std::endl;
   instances.clear();
-
-  std::cerr << "[State] All State instances cleared in a thread-safe manner. EVM will re-read from Go on next access."
-            << std::endl;
 }
 
 // Constructor implementation (used internally by getInstance)

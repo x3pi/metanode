@@ -842,8 +842,6 @@ func (c *Connection) writeLoop(tcpConn net.Conn, sendChan chan network.Message, 
 	writer := bufio.NewWriter(tcpConn)
 	remoteAddr := tcpConn.RemoteAddr().String()
 
-	logger.Info("writeLoop %s: started", remoteAddr)
-
 	handleTerminalWriteError := func(err error) {
 		select {
 		case <-quit:
@@ -937,7 +935,9 @@ func (c *Connection) readLoop(tcpConn net.Conn, requestChan chan<- network.Reque
 	// Hàm này xử lý việc gửi các lỗi nghiêm trọng (khiến kết nối phải đóng)
 	// một cách an toàn để không bị panic.
 	handleTerminalError := func(err error, context string) {
-		logger.Warn("readLoop %s: Terminal error during '%s': %v. Signaling for disconnect.", remoteAddr, context, err)
+		if !errors.Is(err, io.EOF) {
+			logger.Warn("readLoop %s: Terminal error during '%s': %v. Signaling for disconnect.", remoteAddr, context, err)
+		}
 		select {
 		case errorChan <- err:
 			// Đã gửi lỗi thành công. HandleConnection sẽ xử lý việc dọn dẹp.

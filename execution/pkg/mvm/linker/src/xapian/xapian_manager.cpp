@@ -11,9 +11,13 @@
 #include "mvm_linker.hpp" // GetXapianPruneRetentionBlocks / GetCurrentBlockNumberForXapianPrune
 
 #include <chrono>
+#include <condition_variable>
 #include <filesystem> // Cần cho std::filesystem::path
 #include <functional>
 #include <iomanip>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <memory>     // Cần cho std::shared_ptr
 #include <mutex>      // Cần cho std::lock_guard
 #include <mvm/util.h> // Giả định chứa mvm::address_to_hex_string, mvm::uint256_to_double, mvm::keccak_256
@@ -30,6 +34,29 @@
 // Map lưu trữ các instance XapianManager, khóa là đường dẫn database
 std::unordered_map<std::string, std::shared_ptr<XapianManager>> XapianManager::instances;
 std::shared_mutex XapianManager::instances_mutex;
+
+size_t XapianManager::getInstanceCount() {
+  std::shared_lock<std::shared_mutex> read_lock(instances_mutex);
+  return instances.size();
+}
+
+extern "C" struct MvmNativeMemoryStats MVM_GetNativeMemoryStats() {
+  struct MvmNativeMemoryStats st{0, 0, 0, 0};
+#if defined(__GLIBC__)
+  struct mallinfo2 mi = mallinfo2();
+  st.uordblks = static_cast<unsigned long long>(mi.uordblks);
+  st.fordblks = static_cast<unsigned long long>(mi.fordblks);
+  st.hblkhd = static_cast<unsigned long long>(mi.hblkhd);
+#endif
+  st.xapian_instances = static_cast<unsigned long long>(XapianManager::getInstanceCount());
+  return st;
+}
+
+namespace {
+std::atomic<bool> g_xapian_needs_malloc_trim{false};
+std::mutex g_cleaner_sleep_mu;
+std::condition_variable g_cleaner_sleep_cv;
+} // namespace
 
 // Tạo một UUID ngẫu nhiên và trả về dưới dạng chuỗi ký tự thường
 std::string XapianManager::generateUuidLogicalId() {
@@ -1458,7 +1485,9 @@ bool XapianManager::commit_changes(uint64_t blockNumber) {
   // above is the only path that ever skipped it before). Safe to call here, still
   // outside our own db_mutex: this instance can't be concurrently evicted while we
   // already hold changes_mutex (evict_handles() takes changes_mutex first too).
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(db_mutex);
   try {
     uint64_t prev_head = 0;
@@ -1615,7 +1644,11 @@ bool XapianManager::rollbackAboveBlock(uint64_t targetBlock) {
   }
 
   std::unique_lock<ChangesMutex> lock_changes(changes_mutex);
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    std::cerr << "[Xapian Undo ERROR] rollbackAboveBlock(" << targetBlock << ") for " << db_name
+              << ": database could not be reopened" << std::endl;
+    return false;
+  }
 
   bool did_mutate = false;
   {
@@ -1710,7 +1743,9 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
     return false; // Not worth the I/O yet.
   }
 
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return false;
+  }
   std::filesystem::path tmp_path = full_path;
   tmp_path += ".compact_tmp";
   std::filesystem::path backup_path = full_path;
@@ -1761,6 +1796,9 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
   // db_generation/last_gen reopen() check on its *next* acquire (same
   // mechanism commit_changes() already relies on for busy slots).
   try { db.close(); } catch (...) {}
+  db = Xapian::WritableDatabase();
+  is_db_open = false; // set back to true only after a successful reopen below
+  g_xapian_needs_malloc_trim.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> pool_lock(search_pool.pool_mutex);
     for (size_t i = 0; i < search_pool.pool.size(); ++i) {
@@ -1792,6 +1830,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
                << ": " << ec.message() << " -- reopening original in place." << std::endl;
     std::filesystem::remove_all(tmp_path, ec);
     db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+    is_db_open = true;
     return false;
   }
   std::filesystem::rename(tmp_path, full_path, ec);
@@ -1800,6 +1839,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
                << ": " << ec.message() << " -- restoring original from backup." << std::endl;
     std::filesystem::rename(backup_path, full_path, ec); // best-effort restore
     db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+    is_db_open = true;
     return false;
   }
 
@@ -1807,6 +1847,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
   // restore the pre-compact backup so the instance never ends up unusable.
   try {
     db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+    is_db_open = true;
   } catch (const Xapian::Error &e) {
     std::cerr << "[XapianCompact ERROR] reopen of compacted db failed for " << db_name
                << ": " << e.get_msg() << " -- restoring pre-compact backup." << std::endl;
@@ -1814,6 +1855,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
     std::filesystem::rename(backup_path, full_path, ec);
     try {
       db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+      is_db_open = true;
     } catch (...) {}
     return false;
   } catch (const std::exception &e) {
@@ -1823,6 +1865,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
     std::filesystem::rename(backup_path, full_path, ec);
     try {
       db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+      is_db_open = true;
     } catch (...) {}
     return false;
   }
@@ -1873,7 +1916,9 @@ size_t XapianManager::pruneOldVersions(uint64_t currentBlockHeight, uint64_t ret
     return 0;
   }
 
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return 0;
+  }
   std::vector<Xapian::docid> to_delete;
   try {
     // valuestream_begin(254): by construction, ONLY documents that have a
@@ -2213,10 +2258,15 @@ namespace {
 std::atomic<bool> cleaner_running = true; // Cờ điều khiển luồng dọn dẹp
 // Luồng chạy nền để dọn dẹp các instance XapianManager không hoạt động
 std::thread cleaner_thread([] {
-  while (cleaner_running.load()) // Chạy tant khi cờ là true
+  while (cleaner_running.load(std::memory_order_acquire))
   {
-    std::this_thread::sleep_for(std::chrono::minutes(1)); // Ngủ 1 phút
-    if (!cleaner_running.load())
+    {
+      std::unique_lock<std::mutex> sleep_lk(g_cleaner_sleep_mu);
+      g_cleaner_sleep_cv.wait_for(sleep_lk, std::chrono::minutes(1), [] {
+        return !cleaner_running.load(std::memory_order_acquire);
+      });
+    }
+    if (!cleaner_running.load(std::memory_order_acquire))
       break; // Kiểm tra lại cờ sau khi ngủ
 
     std::vector<std::string>
@@ -2247,9 +2297,12 @@ std::thread cleaner_thread([] {
     // onlyIfIdle=true để destroyInstance() tự re-kiểm tra idle/refcount một
     // cách atomic ngay trước khi erase, phòng trường hợp có request mới
     // (getInstance/search) xen vào giữa Giai đoạn 1 và Giai đoạn 2.
+    size_t destroyedCount = 0;
     for (const std::string &key : keys_to_erase) {
       // Gọi hàm destroyInstance để xử lý việc đóng DB, dọn dẹp và xóa khỏi map
-      XapianManager::destroyInstance(key, /*onlyIfIdle=*/true);
+      if (XapianManager::destroyInstance(key, /*onlyIfIdle=*/true)) {
+        ++destroyedCount;
+      }
     }
 
     // Giai đoạn 3: compact các instance vẫn đang "sống" (không nằm trong
@@ -2310,12 +2363,25 @@ std::thread cleaner_thread([] {
         free(retentionRet.data_p);
       }
     }
+
+    int trimmed = 0;
+#if defined(__GLIBC__)
+    if (g_xapian_needs_malloc_trim.exchange(false, std::memory_order_acq_rel)) {
+      trimmed = malloc_trim(0);
+    }
+#endif
+    if (destroyedCount > 0 || trimmed > 0) {
+      std::cerr << "[XAPIAN-CLEAN] destroyed=" << destroyedCount
+                << " remaining=" << XapianManager::getInstanceCount()
+                << " trimmed=" << trimmed << std::endl;
+    }
   }
 });
 
 // Hàm dừng luồng dọn dẹp (ví dụ khi chương trình kết thúc)
 void stopCleanerThread() {
-  cleaner_running.store(false); // Đặt cờ dừng
+  cleaner_running.store(false, std::memory_order_release); // Đặt cờ dừng
+  g_cleaner_sleep_cv.notify_all();
   if (cleaner_thread.joinable()) {
     cleaner_thread.join(); // Chờ luồng kết thúc
   }
@@ -2331,7 +2397,9 @@ struct CleanerStopper {
 bool XapianManager::replay_log(const std::vector<XapianLog::LogEntry> &log_to_replay) {
     if (log_to_replay.empty()) return true;
     std::unique_lock<ChangesMutex> db_lock(changes_mutex);
-    ensure_db_open();
+    if (!ensure_db_open()) {
+        return false;
+    }
     has_uncommitted_writes.store(true, std::memory_order_release);
     if (!has_uncommitted_prev_next_did_) {
         uncommitted_prev_next_did_ = next_did_;
@@ -2567,7 +2635,9 @@ bool XapianManager::revertUncommittedChanges() {
       return true;
   }
 
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(db_mutex);
   
   try {
@@ -2673,10 +2743,16 @@ bool XapianManager::destroyInstance(const std::string &db_path_str, bool onlyIfI
         } catch (const std::exception &) {
         } catch (...) {
         }
+        // Resetting to an empty WritableDatabase drops Xapian's internal Glass
+        // buffers immediately rather than pinning them until ~XapianManager().
+        instance_ptr->db = Xapian::WritableDatabase();
         instance_ptr->is_db_open = false;
     }
 
     instances.erase(it);
+    if (instance_ptr != nullptr) {
+        g_xapian_needs_malloc_trim.store(true, std::memory_order_release);
+    }
     return instance_ptr != nullptr;
 }
 
@@ -2710,26 +2786,38 @@ XapianLog::ComprehensiveLog XapianManager::removeLogsUntilNearestEndCommand()
     comprehensive_log.removeLogsUntilNearestEndCommand();
     return comprehensive_log;
 }
-void XapianManager::ensure_db_open() {
-    if (mvm::IsXapianBasePathEmpty()) return;
+bool XapianManager::ensure_db_open() {
+    if (mvm::IsXapianBasePathEmpty()) return true;
     std::lock_guard<std::mutex> lock(db_mutex);
     if (!is_db_open) {
         try {
             db = openXapianDb(address, db_name);
             is_db_open = true;
-        } catch (...) {}
+        } catch (const Xapian::Error &e) {
+            std::cerr << "[Xapian ERROR] reopen failed for " << db_name << ": " << e.get_msg() << std::endl;
+        } catch (const std::exception &e) {
+            std::cerr << "[Xapian ERROR] reopen failed for " << db_name << ": " << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "[Xapian ERROR] reopen failed for " << db_name << std::endl;
+        }
     }
+    return is_db_open;
 }
 
 void XapianManager::evict_handles() {
     if (mvm::IsXapianBasePathEmpty()) return;
     std::unique_lock<ChangesMutex> ch_lock(changes_mutex);
     std::lock_guard<std::mutex> lock(db_mutex);
+    bool released_any = false;
     if (is_db_open) {
         try { db.close(); } catch (...) {}
+        // close() alone leaves Xapian's internal Glass table buffers allocated;
+        // reassigning an empty WritableDatabase drops them immediately.
+        db = Xapian::WritableDatabase();
         is_db_open = false;
+        released_any = true;
     }
-    
+
     {
         std::lock_guard<std::mutex> s_lock(search_pool.pool_mutex);
         for (size_t i = 0; i < search_pool.pool.size(); ++i) {
@@ -2737,10 +2825,12 @@ void XapianManager::evict_handles() {
                 try { search_pool.pool[i]->close(); } catch (...) {}
                 delete search_pool.pool[i];
                 search_pool.pool[i] = nullptr;
+                search_pool.last_gen[i] = 0;
+                released_any = true;
             }
         }
     }
-    
+
     {
         std::lock_guard<std::mutex> r_lock(simple_read_pool.pool_mutex);
         for (size_t i = 0; i < simple_read_pool.pool.size(); ++i) {
@@ -2748,7 +2838,13 @@ void XapianManager::evict_handles() {
                 try { simple_read_pool.pool[i]->close(); } catch (...) {}
                 delete simple_read_pool.pool[i];
                 simple_read_pool.pool[i] = nullptr;
+                simple_read_pool.last_gen[i] = 0;
+                released_any = true;
             }
         }
+    }
+
+    if (released_any) {
+        g_xapian_needs_malloc_trim.store(true, std::memory_order_release);
     }
 }

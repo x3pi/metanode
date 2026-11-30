@@ -85,3 +85,30 @@ func BenchmarkCommit_10Accounts(b *testing.B) {
 		_, _ = db.Commit()
 	}
 }
+
+func BenchmarkNewAccountStateDB_ReadOnly(b *testing.B) {
+	mem := &testMemoryDB{MemoryDB: storage.NewMemoryDb()}
+	tr, err := p_trie.New(common.Hash{}, mem, true)
+	if err != nil {
+		b.Fatal("failed to create test trie:", err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		adb := NewAccountStateDB(tr, mem)
+		_, _ = adb.AccountState(benchAddr(i))
+	}
+}
+
+func BenchmarkNewOffChainAccountStateDB_Mutate(b *testing.B) {
+	mem := &testMemoryDB{MemoryDB: storage.NewMemoryDb()}
+	tr, err := p_trie.New(common.Hash{}, mem, true)
+	if err != nil {
+		b.Fatal("failed to create test trie:", err)
+	}
+	amt := big.NewInt(1)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		adb := NewOffChainAccountStateDB(tr, mem)
+		_ = adb.AddBalance(benchAddr(i), amt)
+	}
+}

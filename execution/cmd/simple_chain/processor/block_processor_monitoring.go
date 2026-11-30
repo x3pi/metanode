@@ -62,26 +62,33 @@ func (bp *BlockProcessor) startResourceMonitoring() {
 			logger.Error("RESOURCE_MONITOR: 🚨 Very high goroutine count: %d (possible goroutine leak!)", goroutineCount)
 		}
 
-		// Monitor memory
+		// Monitor memory (use m.Sys - m.HeapReleased to match Go runtime's retained OS memory,
+		// excluding pages already returned to OS via MADV_DONTNEED)
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 		allocMB := m.Alloc / 1024 / 1024
-		sysMB := m.Sys / 1024 / 1024
+		retainedBytes := m.Sys
+		if m.Sys > m.HeapReleased {
+			retainedBytes = m.Sys - m.HeapReleased
+		} else {
+			retainedBytes = 0
+		}
+		sysMB := retainedBytes / 1024 / 1024
 
 		// Determine memLimitMB from config (MB precision -> GB -> active resource defaults)
 		memLimitMB := uint64(8) * 1024
 		if bp.config != nil {
-			if m := bp.config.EffectiveGoMemLimitMB(); m > 0 {
-				memLimitMB = uint64(m)
+			if lm := bp.config.EffectiveGoMemLimitMB(); lm > 0 {
+				memLimitMB = uint64(lm)
 			}
 		}
 
-		// Warn at 80% of limit, Error at 95% of limit (since Sys can include large mapped memory)
+		// Warn at 80% of limit, Error at 95% of limit based on retained memory (Sys - HeapReleased)
 		warnAllocMB := memLimitMB * 80 / 100
 		errSysMB := memLimitMB * 95 / 100
 
 		if allocMB > warnAllocMB {
-			logger.Warn("RESOURCE_MONITOR: High memory allocation: %d MB (Sys: %d MB, Config Limit: %d MB)", allocMB, sysMB, memLimitMB)
+			logger.Warn("RESOURCE_MONITOR: High memory allocation: %d MB (Retained: %d MB, Config Limit: %d MB)", allocMB, sysMB, memLimitMB)
 		}
 		if sysMB > errSysMB {
 			logger.Error("RESOURCE_MONITOR: 🚨 Very high memory system usage: %d MB (possible memory leak! Limit: %d MB)", sysMB, memLimitMB)

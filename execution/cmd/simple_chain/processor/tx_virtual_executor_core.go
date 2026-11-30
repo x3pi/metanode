@@ -43,6 +43,10 @@ type TxVirtualExecutor struct {
 	// non-deterministic stateRoot divergence across nodes.
 	blockProcessingLock *sync.RWMutex
 	virtualEvmMutex     sync.Mutex
+
+	readStatsOnce sync.Once
+	readStatsDone chan struct{}
+	rpcStats      mvm.OffChainRPCStats
 }
 
 func NewTxVirtualExecutor(
@@ -62,6 +66,7 @@ func NewTxVirtualExecutor(
 		readTxLimiter:            make(chan struct{}, maxConcurrentReadTx),
 		offChainExecutionLimiter: make(chan struct{}, mvm.DefaultEthCallConcurrency()),
 		blockProcessingLock:      blockProcessingLock,
+		readStatsDone:            make(chan struct{}),
 	}
 	return v
 }
@@ -111,8 +116,6 @@ func (v *TxVirtualExecutor) parseReadTx(body []byte) (types.Transaction, error) 
 func (v *TxVirtualExecutor) ProcessReadTransaction(
 	request network.Request,
 ) error {
-	logger.Info("ProcessReadTransaction: enqueuing for async execution")
-
 	tx, err := v.parseReadTx(request.Message().Body())
 	if err != nil {
 		v.sendTransactionError(request.Connection(), common.Hash{}, -1, err.Error(), nil, request.Message().ID())
@@ -120,7 +123,6 @@ func (v *TxVirtualExecutor) ProcessReadTransaction(
 		return err
 	}
 
-	logger.Info("ProcessReadTransaction tx: %v", tx)
 	// Enqueue to async worker pool — non-blocking
 	select {
 	case v.readTxRequestChan <- readTxRequest{
@@ -142,8 +144,6 @@ func (v *TxVirtualExecutor) ProcessReadTransaction(
 func (v *TxVirtualExecutor) ProcessEstimateGas(
 	request network.Request,
 ) error {
-	logger.Info("ProcessEstimateGas: enqueuing for async execution")
-
 	tx, err := v.parseReadTx(request.Message().Body())
 	if err != nil {
 		v.sendTransactionError(request.Connection(), common.Hash{}, -1, err.Error(), nil, request.Message().ID())
@@ -169,18 +169,51 @@ func (v *TxVirtualExecutor) ProcessEstimateGas(
 	return nil
 }
 
+func (v *TxVirtualExecutor) logReadStatsWindow() {
+	snap, ok := v.rpcStats.Drain()
+	if !ok {
+		return
+	}
+	logger.Info("[RPC-OFFCHAIN-STATS] window=60s calls=%d estimateGas=%d timeouts=%d errors=%d slow(>200ms)=%d avg=%v max=%v active=%d",
+		snap.Calls, snap.Estimates, snap.Timeouts, snap.Errors, snap.Slow, snap.Avg, snap.Max, mvm.ActiveOffChainExecutions())
+}
+
 // startReadTxWorkers spawns n goroutines that consume from readTxRequestChan
 // and execute each read TX asynchronously (Component A).
 func (v *TxVirtualExecutor) startReadTxWorkers(n int) {
+	v.readStatsOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					v.logReadStatsWindow()
+				case <-v.readStatsDone:
+					return
+				}
+			}
+		}()
+	})
+
+	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
-		go func(workerID int) {
-			// logger.Info("Read TX worker %d started", workerID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			for req := range v.readTxRequestChan {
 				v.executeAndRespondReadTx(req)
 			}
-			// logger.Info("Read TX worker %d stopped", workerID)
-		}(i)
+		}()
 	}
+	go func() {
+		wg.Wait()
+		select {
+		case <-v.readStatsDone:
+		default:
+			close(v.readStatsDone)
+		}
+	}()
 }
 
 // executeAndRespondReadTx handles the full lifecycle of a read TX:
@@ -191,9 +224,12 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 	select {
 	case v.readTxLimiter <- struct{}{}:
 		waitDuration := time.Since(startWait)
-		logger.Info("[PERF] Read TX semaphore wait: %v", waitDuration)
+		if waitDuration > 5*time.Millisecond {
+			logger.Warn("[PERF] Read TX semaphore wait slow: %v", waitDuration.Round(time.Millisecond))
+		}
 		defer func() { <-v.readTxLimiter }()
 	case <-time.After(100 * time.Millisecond):
+		v.rpcStats.RecordTimeout()
 		logger.Warn("Read TX limiter timeout, system overloaded")
 		v.sendTransactionError(req.conn, common.Hash{}, -1, "system overloaded, please retry", nil, req.msgID)
 		return
@@ -205,10 +241,18 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 	txHash := tx.Hash()
 
 	startExec := time.Now()
+	var callErr error
+	defer func() {
+		execDuration := time.Since(startExec)
+		if v.rpcStats.Record(req.isEstimateGas, callErr, execDuration, 200*time.Millisecond) {
+			logger.Warn("[PERF] Slow off-chain MVM call: dur=%v isEstimate=%v hash=%s",
+				execDuration.Round(time.Millisecond), req.isEstimateGas, txHash.Hex())
+		}
+	}()
+
 	exRs, err := v.ProcessTransactionOffChain(tx)
-	execDuration := time.Since(startExec)
-	logger.Info("[PERF] Read/Estimate TX ProcessTransactionOffChain: %v, hash: %v", execDuration, txHash.Hex())
 	if err != nil {
+		callErr = err
 		logger.Error("Error executing read/estimate transaction off-chain: %v", err)
 		v.sendTransactionError(req.conn, tx.RHash(), -1, err.Error(), nil, req.msgID)
 		return
@@ -223,6 +267,7 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 
 	if exRs == nil {
 		if !req.isEstimateGas {
+			callErr = fmt.Errorf(errNotSmartContractCall)
 			logger.Error("ExecuteSCResult is nil for read TX: %s", errNotSmartContractCall)
 			v.sendTransactionError(req.conn, tx.RHash(), -1, errNotSmartContractCall, nil, req.msgID)
 			return
@@ -261,12 +306,12 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 
 	b, err := rcp.Marshal()
 	if err != nil {
+		callErr = err
 		logger.Error("Error marshalling receipt: %v", err)
 		v.sendTransactionError(req.conn, tx.RHash(), -1, err.Error(), nil, req.msgID)
 		return
 	}
 
-	logger.Info("Read/Estimate TX executed, sending receipt: %v (msgID=%s), isEstimateGas=%v", rcp, req.msgID, req.isEstimateGas)
 	// Gửi receipt với header ID để client có thể match response
 	respMsg := p_network.NewMessage(&pb.Message{
 		Header: &pb.Header{

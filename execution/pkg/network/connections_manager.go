@@ -244,12 +244,6 @@ func (cm *ConnectionsManager) RemoveConnection(conn network.Connection) {
 		record := val.(connectionRecord)
 		if record.conn == conn {
 			shard.connections.Delete(key)
-			logger.Info(
-				"RemoveConnection: Success",
-				"address", address.Hex(),
-				"type", cTypeStr,
-				"shardIndex", shardIndex,
-			)
 		} else {
 			logger.Warn(
 				"RemoveConnection: Connection không khớp - address: %v, type: %v, key: %v, shardIndex: %d",
@@ -259,14 +253,6 @@ func (cm *ConnectionsManager) RemoveConnection(conn network.Connection) {
 				shardIndex,
 			)
 		}
-	} else {
-		logger.Info(
-			"RemoveConnection: Connection đã được xóa hoặc không tồn tại - address: %v, type: %v, key: %v, shardIndex: %d",
-			address.Hex(),
-			cTypeStr,
-			key,
-			shardIndex,
-		)
 	}
 
 	cm.parentMu.Lock()

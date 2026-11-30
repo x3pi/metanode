@@ -140,7 +140,6 @@ func (bp *BlockProcessor) startIndexingProcess() {
 					bp.uncommittedIndexBlocks = 0
 				}
 				if !bp.isSyncCompleted.Load() {
-					logger.Info("Indexing queue empty, marking sync completed")
 					bp.isSyncCompleted.Store(true)
 				}
 			}

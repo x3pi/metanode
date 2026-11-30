@@ -4,7 +4,7 @@ package mvm
 #cgo CFLAGS: -w
 #cgo CXXFLAGS: -std=c++17 -w
 #cgo LDFLAGS: -L./linker/build/lib/static -lmvm_linker -L./c_mvm/build/lib/static -lmvm -lstdc++
-#cgo CPPFLAGS: -I./linker/build/include
+#cgo CPPFLAGS: -I./linker/include -I./linker/build/include
 #include "mvm_linker.hpp"
 #include <stdlib.h>
 */

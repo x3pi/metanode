@@ -94,6 +94,8 @@ func (bf *TxBatchForwarder) StartForwardingLoop() {
 	emaTPS := 0.0
 	lastBatchTime := time.Now()
 	cycleCount := uint64(0)
+	var lastRaceWarn time.Time
+	var raceWarnSuppressed uint64
 
 	for {
 		<-ticker.C
@@ -173,13 +175,22 @@ func (bf *TxBatchForwarder) StartForwardingLoop() {
 
 		if len(txs) == 0 {
 			if poolSizeBefore > 0 {
-				logger.Warn("⚠️  [TX FLOW] TxsProcessor2: Race condition detected! pool_size=%d->%d, but retrieved 0 transactions. Sleeping 10ms to prevent spin.",
-					poolSizeBefore, poolSizeAfter)
+				if lastRaceWarn.IsZero() || now.Sub(lastRaceWarn) >= 30*time.Second {
+					logger.Warn("⚠️  [TX FLOW] TxsProcessor2: Race condition detected! pool_size=%d->%d, retrieved 0 txs (suppressed=%d in last 30s). Sleeping 10ms.",
+						poolSizeBefore, poolSizeAfter, raceWarnSuppressed)
+					lastRaceWarn = now
+					raceWarnSuppressed = 0
+				} else {
+					raceWarnSuppressed++
+				}
 				// Backoff to prevent 100% CPU spin loop when pool contains only future nonces
 				time.Sleep(10 * time.Millisecond)
+			} else if raceWarnSuppressed > 0 {
+				raceWarnSuppressed = 0
 			}
 			continue
 		}
+		raceWarnSuppressed = 0
 
 		if len(txs) > targetBlockSize {
 			remainingTxs := txs[targetBlockSize:]

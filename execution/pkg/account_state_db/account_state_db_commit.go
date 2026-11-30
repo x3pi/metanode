@@ -1024,8 +1024,8 @@ func (db *AccountStateDB) IntermediateRoot(isLockProcess ...bool) (common.Hash, 
 	db.muTrie.Unlock()
 
 	totalDuration := time.Since(startAll)
-	if totalDirty > 0 {
-		logger.Info("⏱️  [IR-PERF] AccountStateDB IntermediateRoot took %v (collect=%v, sort=%v, marshal=%v, persistWait=%v, batchUpdate=%v, clear=%v, hash=%v, dirtyCount=%d)",
+	if totalDirty > 0 && totalDuration > 50*time.Millisecond {
+		logger.Warn("⏱️  [IR-PERF] Slow AccountStateDB IntermediateRoot took %v (collect=%v, sort=%v, marshal=%v, persistWait=%v, batchUpdate=%v, clear=%v, hash=%v, dirtyCount=%d)",
 			totalDuration.Round(time.Microsecond), collectDuration.Round(time.Microsecond), sortDuration.Round(time.Microsecond),
 			marshalDuration.Round(time.Microsecond), persistDuration.Round(time.Microsecond), batchDuration.Round(time.Microsecond),
 			clearDuration.Round(time.Microsecond), hashDuration.Round(time.Microsecond), totalDirty)

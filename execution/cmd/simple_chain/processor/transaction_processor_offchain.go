@@ -152,7 +152,7 @@ func (v *TxVirtualExecutor) executeTransactionOffChainWithState(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create account state trie: %v", err)
 	}
-	accountStateDB := account_state_db.NewAccountStateDB(accountStateTrie, v.storageManager.GetStorageAccount())
+	accountStateDB := account_state_db.NewOffChainAccountStateDB(accountStateTrie, v.storageManager.GetStorageAccount())
 
 	blockDatabase := block.NewBlockDatabase(v.storageManager.GetStorageBlock())
 	chainStateNew, err := blockchain.NewChainState(v.storageManager, blockDatabase, header, v.chainState.GetConfig(), v.chainState.GetFreeFeeAddress(), "skip_epoch_data") // Empty backupPath for temporary chain state
@@ -237,7 +237,6 @@ func (v *TxVirtualExecutor) executeTransactionOffChainWithState(
 			true,
 		)
 	}
-	logger.Info("MVM execution completed for transaction %v", mvmResult)
 	if mvmResult == nil {
 		return nil, fmt.Errorf("mvmResult is nil")
 	}
@@ -339,7 +338,7 @@ func (v *TxVirtualExecutor) ExecuteTransactionOffChain(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create account state trie: %v", err)
 	}
-	accountStateDB := account_state_db.NewAccountStateDB(accountStateTrie, v.storageManager.GetStorageAccount())
+	accountStateDB := account_state_db.NewOffChainAccountStateDB(accountStateTrie, v.storageManager.GetStorageAccount())
 
 	blockDatabase := block.NewBlockDatabase(v.storageManager.GetStorageBlock())
 	chainStateNew, err := blockchain.NewChainState(v.storageManager, blockDatabase, lastBlockHeader, v.chainState.GetConfig(), v.chainState.GetFreeFeeAddress(), "skip_epoch_data") // Empty backupPath for temporary chain state
@@ -424,7 +423,6 @@ func (v *TxVirtualExecutor) ExecuteTransactionOffChain(
 			true,
 		)
 	}
-	logger.Info("MVM execution completed for transaction %v", mvmResult)
 	if mvmResult == nil {
 		return nil, fmt.Errorf("mvmResult is null for transaction %s", executeTransaction.Hash().Hex())
 	}
