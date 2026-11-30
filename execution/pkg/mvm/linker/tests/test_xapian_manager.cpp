@@ -2356,5 +2356,42 @@ TEST_SUITE("XapianManager") {
         SetXapianBasePath(".test_db_xapian");
         cleanup_test_db(base);
     }
+
+    TEST_CASE("ROLLBACK FAILS WHEN AN EVICTED HANDLE CANNOT BE REOPENED") {
+        std::string base = ".test_db_xapian_reopen_fail_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+        cleanup_test_db(base);
+        XapianManager::destroyAllInstances();
+        SetXapianBasePath(base.c_str());
+
+        mvm::Address addr(810000);
+        const std::string dbName = "reopen_fail_db";
+        auto mgr = create_test_manager(dbName, addr, false);
+        for (uint64_t bn = 1; bn <= 3; ++bn) {
+            uint256_t tx(0xC00000ULL + bn);
+            commit_write(tx, [&]() {
+                return mgr->new_document("val_" + std::to_string(bn), bn, nullptr, &tx);
+            });
+            REQUIRE(mgr->commit_changes(bn));
+        }
+        REQUIRE(mgr->getCommittedHeadBlock() == 3);
+
+        mgr->evict_handles();
+        {
+            // Holding the write lock elsewhere makes the manager's reopen fail.
+            Xapian::WritableDatabase locker(mvm::createFullPath(addr, dbName).string(), Xapian::DB_OPEN);
+            CHECK_FALSE(mgr->rollbackAboveBlock(1));
+            CHECK(XapianManager::rollbackAllAboveBlock(1) < 0);
+            // The on-disk head is untouched (8-byte big-endian 3).
+            CHECK(locker.get_metadata("__mtn_meta_head_block") == std::string(7, '\0') + '\x03');
+        }
+
+        // Once the lock is released the same rollback succeeds and really moves the head.
+        REQUIRE(mgr->rollbackAboveBlock(1));
+        CHECK(mgr->getCommittedHeadBlock() == 1);
+
+        XapianManager::destroyAllInstances();
+        SetXapianBasePath(".test_db_xapian");
+        cleanup_test_db(base);
+    }
 }
 

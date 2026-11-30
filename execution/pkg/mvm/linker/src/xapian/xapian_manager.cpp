@@ -1484,7 +1484,9 @@ bool XapianManager::commit_changes(uint64_t blockNumber) {
   // above is the only path that ever skipped it before). Safe to call here, still
   // outside our own db_mutex: this instance can't be concurrently evicted while we
   // already hold changes_mutex (evict_handles() takes changes_mutex first too).
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(db_mutex);
   try {
     uint64_t prev_head = 0;
@@ -1641,7 +1643,11 @@ bool XapianManager::rollbackAboveBlock(uint64_t targetBlock) {
   }
 
   std::unique_lock<ChangesMutex> lock_changes(changes_mutex);
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    std::cerr << "[Xapian Undo ERROR] rollbackAboveBlock(" << targetBlock << ") for " << db_name
+              << ": database could not be reopened" << std::endl;
+    return false;
+  }
 
   bool did_mutate = false;
   {
@@ -1736,7 +1742,9 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
     return false; // Not worth the I/O yet.
   }
 
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return false;
+  }
   std::filesystem::path tmp_path = full_path;
   tmp_path += ".compact_tmp";
   std::filesystem::path backup_path = full_path;
@@ -1788,6 +1796,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
   // mechanism commit_changes() already relies on for busy slots).
   try { db.close(); } catch (...) {}
   db = Xapian::WritableDatabase();
+  is_db_open = false; // set back to true only after a successful reopen below
   g_xapian_needs_malloc_trim.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> pool_lock(search_pool.pool_mutex);
@@ -1820,6 +1829,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
                << ": " << ec.message() << " -- reopening original in place." << std::endl;
     std::filesystem::remove_all(tmp_path, ec);
     db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+    is_db_open = true;
     return false;
   }
   std::filesystem::rename(tmp_path, full_path, ec);
@@ -1828,6 +1838,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
                << ": " << ec.message() << " -- restoring original from backup." << std::endl;
     std::filesystem::rename(backup_path, full_path, ec); // best-effort restore
     db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+    is_db_open = true;
     return false;
   }
 
@@ -1835,6 +1846,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
   // restore the pre-compact backup so the instance never ends up unusable.
   try {
     db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+    is_db_open = true;
   } catch (const Xapian::Error &e) {
     std::cerr << "[XapianCompact ERROR] reopen of compacted db failed for " << db_name
                << ": " << e.get_msg() << " -- restoring pre-compact backup." << std::endl;
@@ -1842,6 +1854,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
     std::filesystem::rename(backup_path, full_path, ec);
     try {
       db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+      is_db_open = true;
     } catch (...) {}
     return false;
   } catch (const std::exception &e) {
@@ -1851,6 +1864,7 @@ bool XapianManager::compactInPlace(size_t minSizeBytes, std::chrono::minutes min
     std::filesystem::rename(backup_path, full_path, ec);
     try {
       db = Xapian::WritableDatabase(full_path.string(), Xapian::DB_CREATE_OR_OPEN);
+      is_db_open = true;
     } catch (...) {}
     return false;
   }
@@ -1901,7 +1915,9 @@ size_t XapianManager::pruneOldVersions(uint64_t currentBlockHeight, uint64_t ret
     return 0;
   }
 
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return 0;
+  }
   std::vector<Xapian::docid> to_delete;
   try {
     // valuestream_begin(254): by construction, ONLY documents that have a
@@ -2380,7 +2396,9 @@ struct CleanerStopper {
 bool XapianManager::replay_log(const std::vector<XapianLog::LogEntry> &log_to_replay) {
     if (log_to_replay.empty()) return true;
     std::unique_lock<ChangesMutex> db_lock(changes_mutex);
-    ensure_db_open();
+    if (!ensure_db_open()) {
+        return false;
+    }
     has_uncommitted_writes.store(true, std::memory_order_release);
     if (!has_uncommitted_prev_next_did_) {
         uncommitted_prev_next_did_ = next_did_;
@@ -2616,7 +2634,9 @@ bool XapianManager::revertUncommittedChanges() {
       return true;
   }
 
-  ensure_db_open();
+  if (!ensure_db_open()) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(db_mutex);
   
   try {
@@ -2765,15 +2785,22 @@ XapianLog::ComprehensiveLog XapianManager::removeLogsUntilNearestEndCommand()
     comprehensive_log.removeLogsUntilNearestEndCommand();
     return comprehensive_log;
 }
-void XapianManager::ensure_db_open() {
-    if (mvm::IsXapianBasePathEmpty()) return;
+bool XapianManager::ensure_db_open() {
+    if (mvm::IsXapianBasePathEmpty()) return true;
     std::lock_guard<std::mutex> lock(db_mutex);
     if (!is_db_open) {
         try {
             db = openXapianDb(address, db_name);
             is_db_open = true;
-        } catch (...) {}
+        } catch (const Xapian::Error &e) {
+            std::cerr << "[Xapian ERROR] reopen failed for " << db_name << ": " << e.get_msg() << std::endl;
+        } catch (const std::exception &e) {
+            std::cerr << "[Xapian ERROR] reopen failed for " << db_name << ": " << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "[Xapian ERROR] reopen failed for " << db_name << std::endl;
+        }
     }
+    return is_db_open;
 }
 
 void XapianManager::evict_handles() {

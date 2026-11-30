@@ -209,7 +209,9 @@ public:
   // --- Member Variables ---
   Xapian::WritableDatabase db;
   bool is_db_open = true; // Theo dõi trạng thái của file descriptor db
-  void ensure_db_open();
+  // Returns false when an on-disk handle is closed and could not be reopened;
+  // `db` is then an empty handle that silently reads ""/0, so callers must not use it.
+  bool ensure_db_open();
   void evict_handles();
   using ChangesMutex = WriterPreferredSharedMutex;
   mutable ChangesMutex changes_mutex; // Writer-preferred rwlock: cho phép nhiều reader song song, ưu tiên writer khi commit/replay
