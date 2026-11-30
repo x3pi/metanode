@@ -57,7 +57,11 @@ def parse_inventory(file_path):
             'rpc_url': f"http://{h_ip}:{h_port}",
             'p2p_port': h_p2p,
             'node_id': h_val.get('parent_node_id', 0),
-            'validator_address': h_val.get('parent_validator_address', '')
+            'validator_address': h_val.get('parent_validator_address', ''),
+            'ssh_user': str(h_val.get('ansible_user', global_vars.get('ansible_user', 'abc')) or 'abc'),
+            'ssh_port': int(h_val.get('ansible_port', global_vars.get('ansible_port', 22)) or 22),
+            'ssh_key': str(h_val.get('ansible_ssh_private_key_file', global_vars.get('ansible_ssh_private_key_file', '')) or '').strip(),
+            'ansible_connection': str(h_val.get('ansible_connection', global_vars.get('ansible_connection', '')) or '').strip().lower(),
         }
         parent_nodes_map[h_key] = p_node_info
         if not p_primary:
@@ -173,7 +177,12 @@ def parse_inventory(file_path):
                 'forward_port': r_fwd,
                 'address': r_addr,
                 'bls_pubkey': r_bls_pub,
-                'is_bootstrap_leader': r_boot
+                'is_bootstrap_leader': r_boot,
+                'ssh_user': str(r_val.get('ansible_user', 'abc') or 'abc'),
+                'ssh_port': int(r_val.get('ansible_port', 22) or 22),
+                'ssh_key': str(r_val.get('ansible_ssh_private_key_file', '') or '').strip(),
+                'ansible_connection': str(r_val.get('ansible_connection', '') or '').strip().lower(),
+                'systemd_memory_max': str(r_val.get('systemd_memory_max', '') or '').strip(),
             }
             idx += 1
 
@@ -201,6 +210,39 @@ def parse_inventory(file_path):
         'forward_nodes': all_fwd_nodes,
         'clusters': clusters_data
     }
+
+def build_cluster_rpc_config(c_data, active_replicas=None, default_name='exec1'):
+    """Build per-cluster monitor/RPC JSON config without writing any SSH secrets."""
+    c_replicas = active_replicas if active_replicas is not None else (c_data.get('replicas') or {})
+    c_nodes = {r_k: r_v['rpc_url'] for r_k, r_v in c_replicas.items()}
+    ssh_meta = {
+        r_k: {
+            'user': r_v.get('ssh_user', 'abc'),
+            'port': int(r_v.get('ssh_port', 22) or 22),
+            'key': r_v.get('ssh_key', ''),
+            'connection': r_v.get('ansible_connection', ''),
+        }
+        for r_k, r_v in c_replicas.items()
+    }
+    services_meta = {r_k: f"metanode-{r_k}.service" for r_k in c_replicas.keys()}
+    memory_limits = {
+        r_k: r_v.get('systemd_memory_max', '')
+        for r_k, r_v in c_replicas.items()
+        if r_v.get('systemd_memory_max')
+    }
+    return {
+        'nodes': c_nodes,
+        'rpc_nodes': c_nodes,
+        'ws_nodes': {r_k: r_v['ws_url'] for r_k, r_v in c_replicas.items()},
+        'tcp_nodes': {r_k: f"{r_v['ip']}:{r_v['p2p_port']}" for r_k, r_v in c_replicas.items()},
+        'raft_nodes': {r_k: f"{r_v['ip']}:{r_v['raft_port']}" for r_k, r_v in c_replicas.items()},
+        'ssh': ssh_meta,
+        'services': services_meta,
+        'memory_limits': memory_limits,
+        'chain_id': c_data.get('chain_id', 991),
+        'cluster_name': c_data.get('cluster_name', default_name),
+    }
+
 
 def export_tmp_files(info, rpc_nodes_file=None):
     if not rpc_nodes_file:
@@ -294,16 +336,7 @@ def export_tmp_files(info, rpc_nodes_file=None):
             if c_replicas:
                 active_clusters.add(c_name)
                 c_file = f"/tmp/rpc_nodes.{c_name}.json"
-                c_nodes = {r_k: r_v['rpc_url'] for r_k, r_v in c_replicas.items()}
-                c_content = {
-                    'nodes': c_nodes,
-                    'rpc_nodes': c_nodes,
-                    'ws_nodes': {r_k: r_v['ws_url'] for r_k, r_v in c_replicas.items()},
-                    'tcp_nodes': {r_k: f"{r_v['ip']}:{r_v['p2p_port']}" for r_k, r_v in c_replicas.items()},
-                    'raft_nodes': {r_k: f"{r_v['ip']}:{r_v['raft_port']}" for r_k, r_v in c_replicas.items()},
-                    'chain_id': c_data.get('chain_id', 991),
-                    'cluster_name': c_name
-                }
+                c_content = build_cluster_rpc_config(c_data, default_name=c_name)
                 c_tmp = None
                 try:
                     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir='/tmp', delete=False) as cf:
@@ -541,17 +574,7 @@ if __name__ == '__main__':
                 matched_cluster = c_data
                 break
         if matched_cluster:
-            c_replicas = matched_cluster.get('replicas', {})
-            c_nodes = {r_k: r_v['rpc_url'] for r_k, r_v in c_replicas.items()}
-            c_content = {
-                'nodes': c_nodes,
-                'rpc_nodes': c_nodes,
-                'ws_nodes': {r_k: r_v['ws_url'] for r_k, r_v in c_replicas.items()},
-                'tcp_nodes': {r_k: f"{r_v['ip']}:{r_v['p2p_port']}" for r_k, r_v in c_replicas.items()},
-                'raft_nodes': {r_k: f"{r_v['ip']}:{r_v['raft_port']}" for r_k, r_v in c_replicas.items()},
-                'chain_id': matched_cluster.get('chain_id', 991),
-                'cluster_name': matched_cluster.get('cluster_name', ns_filter)
-            }
+            c_content = build_cluster_rpc_config(matched_cluster, default_name=ns_filter)
             print(json.dumps(c_content, indent=2))
         elif ns_filter in ['parent', 'parent_chain'] and parsed.get('parent_nodes'):
             p_nodes = {p_k: p_v['rpc_url'] for p_k, p_v in parsed['parent_nodes'].items()}
