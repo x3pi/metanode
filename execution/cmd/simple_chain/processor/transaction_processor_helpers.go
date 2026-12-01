@@ -17,6 +17,7 @@ import (
 	p_network "github.com/meta-node-blockchain/meta-node/pkg/network"
 	pb "github.com/meta-node-blockchain/meta-node/pkg/proto"
 	"github.com/meta-node-blockchain/meta-node/pkg/transaction"
+	"github.com/meta-node-blockchain/meta-node/types"
 	"github.com/meta-node-blockchain/meta-node/types/network"
 )
 
@@ -412,4 +413,32 @@ func sendToAllConnectionsOfTypeWithContext(
 			connectionTypeName, errorCount, len(allErrors), allErrors)
 	}
 	return nil
+}
+
+// formatTxSummary returns a compact, single-line summary of a transaction (from, to, amount, nonce,
+// and up to 16 bytes of calldata/initcode) for slow/failure diagnostics without bloating logs.
+func formatTxSummary(tx types.Transaction) string {
+	if tx == nil {
+		return "tx=nil"
+	}
+	var data []byte
+	if tx.IsCallContract() && tx.CallData() != nil {
+		data = tx.CallData().Input()
+	} else if tx.IsDeployContract() && tx.DeployData() != nil {
+		data = tx.DeployData().Code()
+	}
+	dataPreview := "0x(len=0)"
+	if len(data) > 0 {
+		n := len(data)
+		if n > 16 {
+			n = 16
+		}
+		dataPreview = fmt.Sprintf("0x%x(len=%d)", data[:n], len(data))
+	}
+	amt := "0"
+	if tx.Amount() != nil {
+		amt = tx.Amount().String()
+	}
+	return fmt.Sprintf("from=%s to=%s amount=%s nonce=%d data=%s",
+		tx.FromAddress().Hex(), tx.ToAddress().Hex(), amt, tx.GetNonce(), dataPreview)
 }

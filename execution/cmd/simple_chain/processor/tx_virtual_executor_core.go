@@ -245,15 +245,15 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 	defer func() {
 		execDuration := time.Since(startExec)
 		if v.rpcStats.Record(req.isEstimateGas, callErr, execDuration, 200*time.Millisecond) {
-			logger.Warn("[PERF] Slow off-chain MVM call: dur=%v isEstimate=%v hash=%s",
-				execDuration.Round(time.Millisecond), req.isEstimateGas, txHash.Hex())
+			logger.Warn("[PERF] Slow off-chain MVM call: dur=%v isEstimate=%v hash=%s %s",
+				execDuration.Round(time.Millisecond), req.isEstimateGas, txHash.Hex(), formatTxSummary(tx))
 		}
 	}()
 
 	exRs, err := v.ProcessTransactionOffChain(tx)
 	if err != nil {
 		callErr = err
-		logger.Error("Error executing read/estimate transaction off-chain: %v", err)
+		logger.Error("Error executing read/estimate transaction off-chain: hash=%s %s err=%v", txHash.Hex(), formatTxSummary(tx), err)
 		v.sendTransactionError(req.conn, tx.RHash(), -1, err.Error(), nil, req.msgID)
 		return
 	}
@@ -268,7 +268,7 @@ func (v *TxVirtualExecutor) executeAndRespondReadTx(req readTxRequest) {
 	if exRs == nil {
 		if !req.isEstimateGas {
 			callErr = fmt.Errorf(errNotSmartContractCall)
-			logger.Error("ExecuteSCResult is nil for read TX: %s", errNotSmartContractCall)
+			logger.Error("ExecuteSCResult is nil for read TX: hash=%s %s err=%s", txHash.Hex(), formatTxSummary(tx), errNotSmartContractCall)
 			v.sendTransactionError(req.conn, tx.RHash(), -1, errNotSmartContractCall, nil, req.msgID)
 			return
 		}

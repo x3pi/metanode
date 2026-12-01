@@ -287,7 +287,6 @@ func (db *TransactionStateDB) Commit() (common.Hash, error) {
 
 	// Giai đoạn 2: Commit trie và chuẩn bị batch ghi vào DB
 	// Giai đoạn này luôn chạy để đảm bảo trạng thái trie trong bộ nhớ được ghi xuống DB.
-	trieCommitTimeStart := time.Now()
 	hash, nodeSet, _, err := db.trie.Commit(true)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("failed to commit trie: %w", err)
@@ -308,7 +307,6 @@ func (db *TransactionStateDB) Commit() (common.Hash, error) {
 		}
 	}
 	batch = append(batch, [2][]byte{lastTransactionStateRootHashKey.Bytes(), hash.Bytes()})
-	logger.Info("✅ [txDB Phase 2] Trie Commit (FFI) & Batch Prep completed in %v. Root hash: %s", time.Since(trieCommitTimeStart), hash.Hex())
 
 	// FlatStateTrie/VerkleStateTrie FIX: Retrieve flat entries for replication to Sub nodes.
 	// Trie.Commit() writes flat entries to local DB async and returns nil NodeSet.
@@ -323,22 +321,18 @@ func (db *TransactionStateDB) Commit() (common.Hash, error) {
 	}
 
 	// Giai đoạn 3: Ghi DB và tuần tự hóa batch
-	dbWriteTimeStart := time.Now()
 	if len(batch) > 0 {
 		if err := db.db.BatchPut(batch); err != nil {
 			return common.Hash{}, fmt.Errorf("failed to batch put to db: %w", err)
 		}
 		if config.ConfigApp != nil {
-			serStart := time.Now()
 			data, serErr := storage.SerializeBatch(flatBatch)
 			if serErr != nil {
 				return common.Hash{}, fmt.Errorf("failed to serialize flat batch: %w", serErr)
 			}
-			logger.Info("✅ [txDB Phase 3] SerializeBatch (%d entries) completed in %v", len(flatBatch), time.Since(serStart))
 			db.SetTxBatchPut(data)
 		}
 	}
-	logger.Info("✅ [Phase 3] DB BatchPut & Serialize completed in %v", time.Since(dbWriteTimeStart))
 
 	// Giai đoạn 4: Dọn dẹp và Reset
 	// Reset trie về trạng thái rỗng để chuẩn bị cho block tiếp theo, giống logic của hàm gốc.
@@ -373,7 +367,6 @@ func (db *TransactionStateDB) IntermediateRoot() (common.Hash, error) {
 		return db.trie.Hash(), nil
 	}
 
-	start := time.Now()
 	// PERF OPTIMIZATION: Parallelize Marshal (CPU-intensive) then batch Update trie (sequential).
 	// For 60K TX this reduces IntermediateRoot from ~1.5s to ~0.3s.
 	// FORK-SAFETY: trie.Hash() is deterministic regardless of Update insertion order
@@ -397,7 +390,6 @@ func (db *TransactionStateDB) IntermediateRoot() (common.Hash, error) {
 	chunkSize := (numDirty + numWorkers - 1) / numWorkers
 	errChan := make(chan error, numWorkers)
 
-	tMarshalStart := time.Now()
 	for w := 0; w < numWorkers; w++ {
 		startIdx := w * chunkSize
 		endIdx := startIdx + chunkSize
@@ -431,17 +423,13 @@ func (db *TransactionStateDB) IntermediateRoot() (common.Hash, error) {
 	if err := <-errChan; err != nil {
 		return common.Hash{}, err
 	}
-	tMarshal := time.Since(tMarshalStart)
 
 	// FORK-SAFETY: Sort by txHash for deterministic trie insertion order
-	tSortStart := time.Now()
 	slices.SortFunc(results, func(a, b marshalResult) int {
 		return a.hash.Cmp(b.hash)
 	})
-	tSort := time.Since(tSortStart)
 
 	// PARALLEL TRIE UPDATE: Use BatchUpdate for multi-core scaling
-	tUpdateStart := time.Now()
 	batchKeys := make([][]byte, len(results))
 	batchValues := make([][]byte, len(results))
 	for i, res := range results {
@@ -454,14 +442,8 @@ func (db *TransactionStateDB) IntermediateRoot() (common.Hash, error) {
 			return common.Hash{}, err
 		}
 	}
-	tUpdate := time.Since(tUpdateStart)
 
-	tHashStart := time.Now()
 	h := db.trie.Hash()
-	tHash := time.Since(tHashStart)
-
-	logger.Info("⏱️ [txs.IntermediateRoot] total=%v marshal=%v sort=%v update=%v hash=%v for %d txs",
-		time.Since(start), tMarshal, tSort, tUpdate, tHash, len(results))
 
 	db.dirtyTransactions = make(map[common.Hash]types.Transaction)
 	return h, nil

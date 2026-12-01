@@ -2,7 +2,6 @@ package processor
 
 import (
 	"sync"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -53,11 +52,7 @@ func (bp *BlockProcessor) ComputeReceiptsRoot(rps []types.Receipt, blockNum uint
 		logger.Debug("🔍 [FORENSIC] Block %d: Input %d receipts to calculateReceiptsRoot. Combined Input Hash: %s", blockNum, len(rps), combinedHash.Hex())
 	}
 
-	startReceipts := time.Now()
 	receipts, receiptsRoot := bp.calculateReceiptsRoot(rps)
-	receiptsRootDuration := time.Since(startReceipts)
-	logger.Info("🧾 [RECEIPTS-ROOT] Block #%d | GEI: %d | ReceiptsRoot: %s | Count: %d | Duration: %v",
-		blockNum, gei, receiptsRoot.Hex(), len(rps), receiptsRootDuration)
 	return receipts, receiptsRoot
 }
 
