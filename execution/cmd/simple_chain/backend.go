@@ -164,6 +164,26 @@ func (api *MetaAPI) ChainId() (hexutil.Big, error) {
 	return api.cachedChainId, nil
 }
 
+// NetAPI implements the standard Ethereum `net_*` namespace using pre-cached static values.
+type NetAPI struct {
+	version string
+}
+
+// Version returns the network/chain ID as a decimal string (`net_version`).
+func (n *NetAPI) Version() string {
+	return n.version
+}
+
+// Web3API implements the standard Ethereum `web3_*` namespace using a static client identifier.
+type Web3API struct {
+	clientVersion string
+}
+
+// ClientVersion returns the static node client version (`web3_clientVersion`).
+func (w *Web3API) ClientVersion() string {
+	return w.clientVersion
+}
+
 type revertError struct {
 	error
 	reason string
@@ -343,26 +363,23 @@ func NewServer(app *App) *http.ServeMux {
 		logger.SyncFileLog()
 		os.Exit(1)
 	}
-	// CORS middleware — allows wildcard origin on browser-facing public RPC and
-	// health endpoints. Admin, debug, and pipeline endpoints do NOT get CORS headers to prevent
-	// cross-site attacks (e.g. browser-based admin API abuse via CSRF).
-	corsMiddleware := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Only allow CORS on browser-facing public endpoints.
-			if r.URL.Path == "/" || r.URL.Path == "/ws" || r.URL.Path == "/health" || r.URL.Path == "/readiness" {
-				w.Header().Set("Access-Control-Allow-Origin", "*")
-				w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-			}
 
-			// Handle preflight
-			if r.Method == http.MethodOptions {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
+	netVersion := ""
+	if app != nil && app.config != nil && app.config.ChainId != nil {
+		netVersion = app.config.ChainId.String()
 	}
+	if err := server.RegisterName("net", &NetAPI{version: netVersion}); err != nil {
+		logger.Error("[FATAL] Không thể đăng ký API net: %v", err)
+		logger.SyncFileLog()
+		os.Exit(1)
+	}
+	if err := server.RegisterName("web3", &Web3API{clientVersion: "MetaNode/v1.0.0"}); err != nil {
+		logger.Error("[FATAL] Không thể đăng ký API web3: %v", err)
+		logger.SyncFileLog()
+		os.Exit(1)
+	}
+
+	corsMiddleware := publicCORSHandler
 
 	// Rate limiter middleware (global + per-IP)
 	rateLimiter := NewRPCRateLimiter(&app.config.RpcRateLimit)
@@ -663,4 +680,23 @@ func raftReadinessStatus(enabled, hasNode, isolated, failed bool) (ok bool, stat
 		return false, "failed"
 	}
 	return true, "ok"
+}
+
+// publicCORSHandler wraps browser-facing public endpoints with wildcard CORS headers and a 2-hour
+// preflight cache (Access-Control-Max-Age: 7200) to eliminate repeated browser OPTIONS requests.
+// Admin, debug, and pipeline endpoints do NOT receive CORS headers.
+func publicCORSHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/ws" || r.URL.Path == "/health" || r.URL.Path == "/readiness" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Max-Age", "7200")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

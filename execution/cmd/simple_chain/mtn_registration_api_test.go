@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -310,4 +313,49 @@ func TestRaftReadinessStatus_OnlyUnhealthyWhenIsolatedOrFailed(t *testing.T) {
 	ok, st = raftReadinessStatus(true, true, false, true)
 	assert.False(t, ok)
 	assert.Equal(t, "failed", st)
+}
+
+func TestPublicCORS_MaxAge(t *testing.T) {
+	handler := publicCORSHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodOptions, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNoContent, rec.Code)
+	assert.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"))
+	assert.Equal(t, "7200", rec.Header().Get("Access-Control-Max-Age"))
+
+	// Admin/non-public endpoints must not get CORS headers.
+	reqAdmin := httptest.NewRequest(http.MethodPost, "/admin", nil)
+	recAdmin := httptest.NewRecorder()
+	handler.ServeHTTP(recAdmin, reqAdmin)
+	assert.Empty(t, recAdmin.Header().Get("Access-Control-Allow-Origin"))
+	assert.Empty(t, recAdmin.Header().Get("Access-Control-Max-Age"))
+}
+
+func TestStaticNetAndWeb3RPC(t *testing.T) {
+	srv := rpc.NewServer()
+	meta := &MetaAPI{App: &App{config: &config.SimpleChainConfig{ChainId: big.NewInt(991)}}}
+	meta.initCaches()
+	require.NoError(t, srv.RegisterName("eth", meta))
+	require.NoError(t, srv.RegisterName("net", &NetAPI{version: "991"}))
+	require.NoError(t, srv.RegisterName("web3", &Web3API{clientVersion: "MetaNode/v1.0.0"}))
+
+	cl := rpc.DialInProc(srv)
+	defer cl.Close()
+
+	var chainHex string
+	require.NoError(t, cl.Call(&chainHex, "eth_chainId"))
+	assert.Equal(t, "0x3df", chainHex)
+
+	var netVer string
+	require.NoError(t, cl.Call(&netVer, "net_version"))
+	assert.Equal(t, "991", netVer)
+
+	var clientVer string
+	require.NoError(t, cl.Call(&clientVer, "web3_clientVersion"))
+	assert.Equal(t, "MetaNode/v1.0.0", clientVer)
 }
