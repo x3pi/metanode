@@ -332,7 +332,7 @@ func (tp *TransactionProcessor) executeAndAddTx(req injectionRequest) {
 			if !req.rawEth {
 				// SECURITY FIX: For native transactions, verify cryptographic signature before trusting FromAddress
 				if txErr := tx_processor.VerifyTransaction(tx, tp.chainState, nil); txErr != nil {
-					logger.Warn("executeAndAddTx: invalid signature before helppay: %v", txErr)
+					logger.Warn("executeAndAddTx: invalid signature before helppay: %s err=%v", formatTxSummary(tx), txErr)
 					tp.sendTransactionError(req.conn, tx.Hash(), int64(txErr.Code), fmt.Sprintf("invalid transaction: %v", txErr), nil, req.msgID)
 					return
 				}
@@ -355,7 +355,7 @@ func (tp *TransactionProcessor) executeAndAddTx(req injectionRequest) {
 				if ethTxHash != (common.Hash{}) {
 					errHash = ethTxHash
 				}
-				logger.Warn("executeAndAddTx: helppay precheck/concurrency rejected for %s: %v", fromAddr.Hex(), err)
+				logger.Warn("executeAndAddTx: helppay precheck/concurrency rejected: %s err=%v", formatTxSummary(tx), err)
 				tp.sendTransactionError(req.conn, errHash, -32005, err.Error(), nil, req.msgID)
 				return
 			}
@@ -498,7 +498,7 @@ func (tp *TransactionProcessor) processTransactionFromClient(
 	}
 	if err != nil {
 		tx_processor.GlobalTxTraceStore.UpdateTrace(tx.Hash(), "MEMPOOL_ADD_FAILED", err.Error())
-		logger.Warn("⚠️ [TX REJECTED] AddTransactionToPool failed: txHash=%s, msg=%s", tx.Hash().Hex(), err.Error())
+		logger.Warn("⚠️ [TX REJECTED] AddTransactionToPool failed: txHash=%s %s msg=%s", tx.Hash().Hex(), formatTxSummary(tx), err.Error())
 		errHash := tx.Hash()
 		if respHash != (common.Hash{}) {
 			errHash = respHash

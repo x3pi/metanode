@@ -730,11 +730,9 @@ func (bp *BlockProcessor) commitToMemoryParallel(txDB *transaction_state_db.Tran
 		codeBatchPut = bp.chainState.GetSmartContractDB().GetCodeBatchPut()
 	}
 
-	overallDuration := time.Since(overallStart)
-	if overallDuration > 10*time.Millisecond {
-		logger.Info("[PERF] Block #%d commitToMemoryParallel Breakdown:\n   - SmartContractDB (Seq):    %v\n   - Tasks (Parallel Max):     %v (task: %s)\n   - Persist Account DB:       %v\n   - Persist Stake DB:         %v\n   - Persist Receipts DB:      %v\n   - 🚀 TOTAL COMMIT MEMORY:    %v",
-			blockNumber, scDuration, maxDuration, maxTask, accountPersistDuration, stakePersistDuration, receiptPersistDuration, overallDuration)
-	}
+	_ = overallStart
+	_ = maxDuration
+	_ = maxTask
 
 	return accountBatch, stakeBatch, smartContractBatch, smartContractStorageBatch, codeBatchPut, smartContractNomtPayload, nil
 }

@@ -437,7 +437,6 @@ func (r *Receipts) IntermediateRoot() (common.Hash, error) {
 		return r.trie.Hash(), nil
 	}
 
-	start := time.Now()
 	// FORK-SAFETY: Sort receipts by txHash for deterministic trie insertion order
 	type receiptEntry struct {
 		txHash common.Hash
@@ -452,7 +451,6 @@ func (r *Receipts) IntermediateRoot() (common.Hash, error) {
 
 	// Phase 1: Parallel Marshalling
 	// Marshalling 65K receipts is CPU bound.
-	tMarshalStart := time.Now()
 	var wg sync.WaitGroup
 	numWorkers := runtime.NumCPU()
 	if numWorkers > 32 {
@@ -492,10 +490,8 @@ func (r *Receipts) IntermediateRoot() (common.Hash, error) {
 	if err := <-errChan; err != nil {
 		return common.Hash{}, err
 	}
-	tMarshal := time.Since(tMarshalStart)
 
 	// Phase 2: Sort by TransactionIndex for deterministic block-order insertion.
-	tSortStart := time.Now()
 	slices.SortFunc(entries, func(a, b receiptEntry) int {
 		if a.index < b.index {
 			return -1
@@ -505,10 +501,8 @@ func (r *Receipts) IntermediateRoot() (common.Hash, error) {
 		}
 		return 0
 	})
-	tSort := time.Since(tSortStart)
 
 	// Phase 3: Update trie
-	tUpdateStart := time.Now()
 	batchKeys := make([][]byte, len(entries))
 	batchValues := make([][]byte, len(entries))
 	for i, entry := range entries {
@@ -519,14 +513,8 @@ func (r *Receipts) IntermediateRoot() (common.Hash, error) {
 	if err := r.trie.BatchUpdate(batchKeys, batchValues); err != nil {
 		return common.Hash{}, err
 	}
-	tUpdate := time.Since(tUpdateStart)
 
-	tHashStart := time.Now()
 	h := r.trie.Hash()
-	tHash := time.Since(tHashStart)
-
-	logger.Info("⏱️ [receipts.IntermediateRoot] total=%v marshal=%v sort=%v update=%v hash=%v for %d receipts",
-		time.Since(start), tMarshal, tSort, tUpdate, tHash, len(entries))
 
 	r.dirtyReceipts = make(map[common.Hash]types.Receipt)
 	return h, nil
