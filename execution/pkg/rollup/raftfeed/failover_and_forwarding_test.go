@@ -1010,3 +1010,146 @@ func TestWatchdog_IdleLeaderDoesNotFalseStall(t *testing.T) {
 		t.Fatalf("AutoStepDownCount=%d, want 0 (false stall after idle)", got)
 	}
 }
+
+// TestWatchdog_ChronicLagEvaluatedWhileProgressing: the chronic-lag trigger exists for a leader that keeps making
+// progress, only too slowly. Progress seen while probing peers must not skip the lag check. Here the slow leader's
+// durable keeps advancing (one block per 50ms) while the load produces blocks much faster, so it falls ever further
+// behind its followers and must hand over (Tier 1 only).
+// Note: whether a given tick sees progress exactly during the probe is timing-dependent, so this is a regression
+// guard for the lag path rather than a deterministic reproduction of the old early-continue.
+func TestWatchdog_ChronicLagEvaluatedWhileProgressing(t *testing.T) {
+	h := newHarness(t, 3)
+	var slowID atomic.Value
+	slowID.Store("")
+	var slowFrom atomic.Int64 // unix nanos when the slow-down started
+	var slowBase atomic.Uint64
+	h.durableOf = func(m *member) func() uint64 {
+		return func() uint64 {
+			have := m.disk.last.Load()
+			if slowID.Load().(string) != m.id {
+				return have
+			}
+			allowed := slowBase.Load() + uint64(time.Since(time.Unix(0, slowFrom.Load()))/(50*time.Millisecond))
+			if allowed < have {
+				return allowed
+			}
+			return have
+		}
+	}
+	h.mutate = func(rc *config.RaftConfig) {
+		rc.LeaderStallTimeoutMs = 800
+		rc.LeaderLagBlocks = 5
+		rc.LeaderLagSec = 1
+		rc.StepDownMinIntervalSec = 30
+	}
+	h.startAll()
+	l0 := h.leader()
+	h.submit(l0, testBatch(t, 0))
+	h.waitBlocks(1, h.m...)
+	slowBase.Store(l0.disk.last.Load())
+	slowFrom.Store(time.Now().UnixNano())
+	slowID.Store(l0.id)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		nonce := uint64(1)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for _, m := range h.m {
+				if m.node != nil && m.node.IsLeader() {
+					_ = m.node.Submit(testBatch(t, nonce))
+					nonce++
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+
+	waitUntil(t, testTimeout(10*time.Second), "a slow-but-progressing leader hands over on chronic lag", func() bool {
+		for _, m := range h.m {
+			if m != l0 && m.node != nil && m.node.IsLeader() {
+				return true
+			}
+		}
+		return false
+	})
+	if got := l0.node.Metrics().AutoStepDownCount; got == 0 {
+		t.Fatalf("AutoStepDownCount=%d, want > 0", got)
+	}
+	if l0.node.Isolated() {
+		t.Fatal("chronic lag must use Tier 1 only, never isolate")
+	}
+}
+
+// TestHandOffRegisterAccount_NeverHandledLocally: the follower hand-off path must only succeed when a REMOTE leader
+// accepted the request. On the leader itself it fails without touching the local handler; from a follower it reaches
+// the leader's handler.
+func TestHandOffRegisterAccount_NeverHandledLocally(t *testing.T) {
+	h := newHarness(t, 3)
+	handlers := map[string]*recordingRegHandler{}
+	h.regHandlers = map[string]RegistrationHandler{}
+	for _, id := range []string{"n0", "n1", "n2"} {
+		rh := &recordingRegHandler{}
+		handlers[id] = rh
+		h.regHandlers[id] = rh
+	}
+	h.startAll()
+	l := h.leader()
+	addr := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+
+	if _, err := l.node.HandOffRegisterAccount(addr, []byte{1}); !errors.Is(err, errHandOffToSelf) {
+		t.Fatalf("hand-off on the leader: err=%v, want errHandOffToSelf", err)
+	}
+	if n := handlers[l.id].submits(); n != 0 {
+		t.Fatalf("leader handled its own hand-off locally (%d submits)", n)
+	}
+
+	var f *member
+	for _, m := range h.m {
+		if m != l {
+			f = m
+			break
+		}
+	}
+	waitUntil(t, testTimeout(5*time.Second), "follower hand-off reaches the leader", func() bool {
+		_, err := f.node.HandOffRegisterAccount(addr, []byte{1})
+		return err == nil
+	})
+	if n := handlers[l.id].submits(); n == 0 {
+		t.Fatal("leader handler did not receive the handed-off request")
+	}
+	if n := handlers[f.id].submits(); n != 0 {
+		t.Fatalf("follower handled the hand-off locally (%d submits)", n)
+	}
+}
+
+type recordingRegHandler struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (r *recordingRegHandler) Submit(common.Address, []byte) (RegistrationStatusResult, error) {
+	r.mu.Lock()
+	r.n++
+	r.mu.Unlock()
+	return RegistrationStatusResult{Status: "PENDING"}, nil
+}
+
+func (r *recordingRegHandler) Status(common.Address) RegistrationStatusResult {
+	return RegistrationStatusResult{Status: "NONE"}
+}
+
+func (r *recordingRegHandler) submits() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.n
+}

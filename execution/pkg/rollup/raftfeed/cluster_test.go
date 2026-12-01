@@ -117,6 +117,7 @@ type harness struct {
 	wrap        map[string]func(raft.LogStore) raft.LogStore // per node id
 	join        map[string]bool                              // node ids started with join_existing_chain
 	sinkCap     int
+	durableOf   func(m *member) func() uint64 // optional: replaces a member's durable reader (default m.disk.last.Load)
 	regHandlers map[string]RegistrationHandler
 	onBecome    map[string]func()
 	alertSinks  map[string]func(string)
@@ -204,8 +205,12 @@ func (h *harness) start(m *member) {
 	sink := make(chan *pb.ExecutableBlock, sinkCap)
 	m.stopPipe = make(chan struct{})
 	go m.disk.run(sink, m.stopPipe)
+	durable := m.disk.last.Load
+	if h.durableOf != nil {
+		durable = h.durableOf(m)
+	}
 	nd, err := startNode(ClusterConfig{
-		Raft: h.rcfg(m), Sink: sink, Durable: m.disk.last.Load, Secret: h.secret,
+		Raft: h.rcfg(m), Sink: sink, Durable: durable, Secret: h.secret,
 		Transport: tr, ForwardListener: ln, Tune: h.tune, WrapLogStore: h.wrap[m.id], BlockHash: h.blockHashFor(m), ForwardAddrOf: h.fwdOf,
 		StateSource: &diskStateSource{d: m.disk}, StateTransferDir: filepath.Join(m.dir, "state_transfer"),
 		RegistrationHandler: h.regHandlers[m.id], OnBecomeLeader: h.onBecome[m.id], AlertSink: h.alertSinks[m.id],

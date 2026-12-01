@@ -365,7 +365,8 @@ func (r *RegistrationRelay) SetLeaderChecker(fn func() bool) {
 }
 
 // SetLeaderForwarder configures how a Raft follower hands unsent owned requests (e.g. accepted while it was leader)
-// over to the current leader, so they are not stranded on a node that may never lead again.
+// over to the current leader, so they are not stranded on a node that may never lead again. fn must return nil only
+// when a REMOTE leader accepted the request: it must never handle it on this node.
 func (r *RegistrationRelay) SetLeaderForwarder(fn func(user common.Address, userSig []byte) error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -763,9 +764,19 @@ func (r *RegistrationRelay) handOffToLeader() {
 	r.mu.Unlock()
 
 	for _, it := range items {
+		// canSend was sampled at the start of the tick; this node may have become leader since (verify step makes
+		// network calls). A leader keeps and sends its own requests.
+		if r.canSendToParent() {
+			return
+		}
 		if err := fwd(it.user, it.sig); err != nil {
-			// No reachable leader (election, partition): keep the request and retry next tick.
+			// No reachable leader (election, partition) or this node is the leader: keep the request.
 			log.Printf("RegistrationRelay: hand-off of %s to the Raft leader failed, will retry: %v", it.user.Hex(), err)
+			return
+		}
+		if r.canSendToParent() {
+			// Became leader during the call: keep the owned copy (the remote node's copy is deduplicated by the
+			// Parent registry lookup in prepareRelay).
 			return
 		}
 		prov := isProv != nil && isProv(it.user)
@@ -1232,7 +1243,9 @@ func (r *RegistrationRelay) relayOne(user common.Address) {
 // network/quorum error (so ProcessBatch stops polling further accounts in the same tick).
 func (r *RegistrationRelay) prepareRelay(user common.Address) (shouldSend bool, netErr bool) {
 	e, ok := r.snapshot(user)
-	if !ok || (e.status != RegStatusPending && e.status != RegStatusProvisional) {
+	// watchOnly (e.g. a handed-off request whose address is still in r.queue) has no userSig and must never be sent;
+	// submitted ones are already on the Parent Chain and are followed by verifyOne.
+	if !ok || e.watchOnly || e.submitted || (e.status != RegStatusPending && e.status != RegStatusProvisional) {
 		return false, false
 	}
 	if r.registered != nil && r.registered(user) {

@@ -468,7 +468,7 @@ func NewApp(configFilePath string, logLevel int) (*App, error) {
 		if raftMode {
 			app.regRelay.SetLeaderChecker(raftfeed.IsLeader)
 			app.regRelay.SetLeaderForwarder(func(user e_common.Address, userSig []byte) error {
-				_, err := raftfeed.ForwardRegisterAccount(user, userSig)
+				_, err := raftfeed.HandOffRegisterAccount(user, userSig)
 				return err
 			})
 			raftfeed.SetRegistrationHandler(&registrationRelayAdapter{relay: app.regRelay})

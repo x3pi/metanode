@@ -352,6 +352,15 @@ func ForwardRegisterAccount(addr common.Address, userSig []byte) (RegistrationSt
 	return n.ForwardRegisterAccount(addr, userSig)
 }
 
+// HandOffRegisterAccount hands a registration request to a remote Raft leader; it never handles it locally.
+func HandOffRegisterAccount(addr common.Address, userSig []byte) (RegistrationStatusResult, error) {
+	n := cluster.Load()
+	if n == nil {
+		return RegistrationStatusResult{}, errors.New("raft cluster is not running")
+	}
+	return n.HandOffRegisterAccount(addr, userSig)
+}
+
 // ForwardRegistrationStatus queries the active Raft leader for an address's registration status.
 func ForwardRegistrationStatus(addr common.Address) (RegistrationStatusResult, error) {
 	n := cluster.Load()

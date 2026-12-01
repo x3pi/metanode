@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/hashicorp/raft"
 
 	"github.com/meta-node-blockchain/meta-node/pkg/logger"
 )
@@ -189,20 +190,40 @@ func (n *Node) signedForwardPost(addr, path, contentType string, body []byte) (i
 
 // ForwardRegisterAccount submits an account registration to the active Raft leader.
 func (n *Node) ForwardRegisterAccount(addr common.Address, userSig []byte) (RegistrationStatusResult, error) {
-	return n.forwardRegisterRPC(registerPath, registerForwardReq{Address: addr.Hex(), UserSig: userSig})
+	return n.forwardRegisterRPC(registerPath, registerForwardReq{Address: addr.Hex(), UserSig: userSig}, false)
+}
+
+// HandOffRegisterAccount sends a registration request to ANOTHER node acting as leader and never handles it locally:
+// it fails if this node is (or is told it is) the leader. A nil error therefore means a remote leader accepted and
+// persisted the request, which is what a follower needs before dropping its own copy.
+func (n *Node) HandOffRegisterAccount(addr common.Address, userSig []byte) (RegistrationStatusResult, error) {
+	return n.forwardRegisterRPC(registerPath, registerForwardReq{Address: addr.Hex(), UserSig: userSig}, true)
 }
 
 // ForwardRegistrationStatus queries the active Raft leader's registration table for addr.
 func (n *Node) ForwardRegistrationStatus(addr common.Address) (RegistrationStatusResult, error) {
-	return n.forwardRegisterRPC(registerStatusPath, registerForwardReq{Address: addr.Hex()})
+	return n.forwardRegisterRPC(registerStatusPath, registerForwardReq{Address: addr.Hex()}, false)
 }
 
-func (n *Node) forwardRegisterRPC(path string, payload registerForwardReq) (RegistrationStatusResult, error) {
+var errHandOffToSelf = errors.New("this node is the raft leader: nothing to hand off")
+
+// forwardRegisterRPC sends payload to the leader. With remoteOnly it never answers locally and refuses any target
+// that is this node itself (including a redirect back to it).
+func (n *Node) forwardRegisterRPC(path string, payload registerForwardReq, remoteOnly bool) (RegistrationStatusResult, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return RegistrationStatusResult{}, err
 	}
-	if n.IsLeader() && n.canLeadWork() {
+	selfAddr, _ := n.forwardAddrFor(raft.ServerID(n.cfg.NodeID))
+	isSelf := func(target string) bool { return selfAddr != "" && target == selfAddr }
+	if remoteOnly {
+		if n.IsLeader() {
+			return RegistrationStatusResult{}, errHandOffToSelf
+		}
+		if _, id := n.raft.LeaderWithID(); string(id) == n.cfg.NodeID {
+			return RegistrationStatusResult{}, errHandOffToSelf
+		}
+	} else if n.IsLeader() && n.canLeadWork() {
 		if h := n.registrationHandler(); h != nil {
 			addr := common.HexToAddress(payload.Address)
 			if path == registerPath {
@@ -218,6 +239,9 @@ func (n *Node) forwardRegisterRPC(path string, payload registerForwardReq) (Regi
 		return RegistrationStatusResult{}, errors.New("no active raft leader available")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		if remoteOnly && isSelf(target) {
+			return RegistrationStatusResult{}, errHandOffToSelf
+		}
 		code, hdr, respBody, err := n.signedForwardPost(target, path, "application/json", body)
 		if err != nil {
 			return RegistrationStatusResult{}, fmt.Errorf("forward %s to leader %s failed: %w", path, target, err)

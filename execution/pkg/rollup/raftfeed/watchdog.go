@@ -188,11 +188,15 @@ func (n *Node) stallWatchdogLoop() {
 		postApplied := n.raft.AppliedIndex()
 		postDurable := n.currentDurable()
 		if postApplied > curApplied || postDurable > curDurable {
-			// Progress happened while probing; reset baseline and skip failover this tick.
+			// Progress happened while probing: not stalled. The chronic-lag check still runs, since it exists
+			// precisely for a leader that keeps progressing but too slowly.
 			lastApplied = postApplied
 			lastDurable = postDurable
 			lastProgressAt = now
-			continue
+			stallReady = false
+			if !lagEnabled {
+				continue
+			}
 		}
 		healthy, ahead, lagTarget := evaluatePeerHealth(peers, postApplied, postDurable, uint64(n.cfg.LeaderLagBlocks))
 		if healthy < quorum {
