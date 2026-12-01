@@ -59,6 +59,15 @@ type ClusterConfig struct {
 	// ForwardAddrOf is a test hook resolving members that are in neither peers[] nor derivable by offset.
 	ForwardAddrOf func(raft.ServerID) (string, bool)
 
+	// RegistrationHandler handles forwarded account registrations when this replica leads.
+	// When nil, startNode falls back to the package-level handler set via SetRegistrationHandler.
+	RegistrationHandler RegistrationHandler
+	// OnBecomeLeader is invoked whenever this replica transitions into the Raft leader role.
+	// When nil, startNode falls back to the hook set via SetOnBecomeLeader.
+	OnBecomeLeader func()
+	// AlertSink receives operator alerts from the stall watchdog (defaults to SetAlertSink hook).
+	AlertSink func(string)
+
 	// Test hooks: an injected transport (in-memory, partitionable), an already bound forward listener, a secret.
 	WrapLogStore    func(raft.LogStore) raft.LogStore // test hook: inject log-store faults
 	Tune            func(*raft.Config)                // last word on the library config (e.g. a short snapshot interval)
@@ -100,18 +109,22 @@ type Node struct {
 	inflight chan inflight
 	metrics  *Metrics
 
-	forwardAddr   map[raft.ServerID]string
-	forwardAddrOf func(raft.ServerID) (string, bool) // test hook (members the static list does not know)
-	member        membership
-	state         stateTransfer
-	logStore      raft.LogStore
-	snapMu        sync.Mutex
-	snapHold      atomic.Bool
-	snapTimer     *time.Timer
-	reloadBase    raft.ReloadableConfig // the configured values a released hold goes back to
-	draining      atomic.Bool           // leader is being drained for a leadership transfer: accept no new batches
-	client        *http.Client
-	httpSrv       *http.Server
+	forwardAddr    map[raft.ServerID]string
+	forwardAddrOf  func(raft.ServerID) (string, bool) // test hook (members the static list does not know)
+	member         membership
+	state          stateTransfer
+	logStore       raft.LogStore
+	snapMu         sync.Mutex
+	snapHold       atomic.Bool
+	snapTimer      *time.Timer
+	reloadBase     raft.ReloadableConfig // the configured values a released hold goes back to
+	draining       atomic.Bool           // leader is being drained for a leadership transfer: accept no new batches
+	isolated       atomic.Bool           // node isolated itself from Raft after unrecoverable leader stall (never crash)
+	regHandler     RegistrationHandler
+	onBecomeLeader func()
+	alertSink      func(string)
+	client         *http.Client
+	httpSrv        *http.Server
 
 	stop     chan struct{}
 	ready    chan struct{} // closed once n.raft is assigned
@@ -173,12 +186,15 @@ func startNode(cc ClusterConfig) (*Node, error) {
 	}
 	n := &Node{
 		cfg: rc, secret: secret, now: cc.Now,
-		proposeQ:      make(chan proposal, rc.ProposeQueueSize),
-		inflight:      make(chan inflight, rc.ProposeQueueSize),
-		metrics:       &Metrics{},
-		forwardAddr:   map[raft.ServerID]string{},
-		forwardAddrOf: cc.ForwardAddrOf,
-		state:         stateTransfer{base: cc.StateTransferDir, source: cc.StateSource},
+		proposeQ:       make(chan proposal, rc.ProposeQueueSize),
+		inflight:       make(chan inflight, rc.MaxUnappliedEntries),
+		metrics:        &Metrics{},
+		forwardAddr:    map[raft.ServerID]string{},
+		forwardAddrOf:  cc.ForwardAddrOf,
+		regHandler:     cc.RegistrationHandler,
+		onBecomeLeader: cc.OnBecomeLeader,
+		alertSink:      cc.AlertSink,
+		state:          stateTransfer{base: cc.StateTransferDir, source: cc.StateSource},
 		client: &http.Client{
 			Timeout:       forwardTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -316,6 +332,8 @@ func (n *Node) start(cc ClusterConfig) error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(submitPath, n.handleSubmit)
+	mux.HandleFunc(registerPath, n.handleRegister)
+	mux.HandleFunc(registerStatusPath, n.handleRegisterStatus)
 	mux.HandleFunc(hashPath, n.handleBlockHash)
 	mux.HandleFunc("/raft/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if !n.verifyForwardAuth(r, nil) && !isRaftLoopbackAddr(r.RemoteAddr) {
@@ -327,11 +345,13 @@ func (n *Node) start(cc ClusterConfig) error {
 	n.registerAdmin(mux)
 	n.registerState(mux)
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
-	n.wg.Add(4)
+	n.wg.Add(6)
 	go func() { defer n.wg.Done(); n.attestLoop() }()
 	go func() { defer n.wg.Done(); _ = n.httpSrv.Serve(ln) }()
 	go func() { defer n.wg.Done(); n.proposeLoop() }()
 	go func() { defer n.wg.Done(); n.resultLoop() }()
+	go func() { defer n.wg.Done(); n.observeLeaderLoop() }()
+	go func() { defer n.wg.Done(); n.stallWatchdogLoop() }()
 	return nil
 }
 
@@ -367,7 +387,7 @@ func (n *Node) Submit(batch []byte) bool {
 // SubmitStatus returns the detailed submitStatus (statusAccepted, statusTooLarge, statusNoLeader, etc.)
 // for both local proposal (on leader) and forwarded proposal (on follower).
 func (n *Node) SubmitStatus(batch []byte) submitStatus {
-	if n.failed.Load() || n.draining.Load() {
+	if !n.canLeadWork() {
 		return statusNoLeader
 	}
 	if n.raft.State() == raft.Leader {
@@ -388,7 +408,7 @@ func (n *Node) MaxBatchBytes() int {
 // A malformed or empty batch can never become a block and would halt every replica if proposed, so it is
 // dropped here (counted), exactly like the C1 feeder.
 func (n *Node) submitLocal(batch []byte) submitStatus {
-	if n.failed.Load() || n.draining.Load() {
+	if !n.canLeadWork() {
 		return statusNoLeader
 	}
 	if n.raft.State() != raft.Leader {
@@ -617,10 +637,38 @@ func (n *Node) resultLoop() {
 	}
 }
 
+func (n *Node) canLeadWork() bool {
+	return n != nil && !n.failed.Load() && !n.draining.Load() && !n.isolated.Load()
+}
+
+func (n *Node) registrationHandler() RegistrationHandler {
+	if n != nil && n.regHandler != nil {
+		return n.regHandler
+	}
+	return getRegistrationHandler()
+}
+
+func (n *Node) becomeLeaderHook() func() {
+	if n != nil && n.onBecomeLeader != nil {
+		return n.onBecomeLeader
+	}
+	return getOnBecomeLeader()
+}
+
+func (n *Node) emitAlert(msg string) {
+	if n != nil && n.alertSink != nil {
+		n.alertSink(msg)
+		return
+	}
+	if fn := getAlertSink(); fn != nil {
+		fn(msg)
+	}
+}
+
 // Ready reports whether this node may accept transactions: a leader is known, the replica has not failed and,
 // on the leader, the propose queue has room.
 func (n *Node) Ready() bool {
-	if n.failed.Load() || n.draining.Load() {
+	if !n.canLeadWork() {
 		return false
 	}
 	if n.raft.State() == raft.Leader {
@@ -632,10 +680,15 @@ func (n *Node) Ready() bool {
 
 // IsLeader reports whether this replica currently leads.
 func (n *Node) IsLeader() bool {
-	if n.raft == nil {
+	if n == nil || n.raft == nil || n.isolated.Load() {
 		return false
 	}
 	return n.raft.State() == raft.Leader
+}
+
+// Isolated reports whether the stall watchdog isolated this replica from Raft without crashing the process.
+func (n *Node) Isolated() bool {
+	return n != nil && n.isolated.Load()
 }
 
 // LastAttested returns the highest block number verified by majority attestation.

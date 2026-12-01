@@ -44,6 +44,20 @@ type RaftConfig struct {
 	SnapshotIntervalS    int `json:"snapshot_interval_s,omitempty"`     // default 120
 	SnapshotThreshold    int `json:"snapshot_threshold,omitempty"`      // default 8192
 	TrailingLogs         int `json:"trailing_logs,omitempty"`           // default 10240
+	// MaxUnappliedEntries bounds in-flight Raft apply entries below hashicorp/raft's 128-slot fsmMutateCh
+	// so leaderLoop remains responsive for LeadershipTransfer even if FSM/Sink stalls (default 64, must be < 128).
+	MaxUnappliedEntries int `json:"max_unapplied_entries,omitempty"`
+	// LeaderStallTimeoutMs triggers No-Crash failover when leader's AppliedIndex and Durable stall while a healthy peer is ahead
+	// (default 15000ms; < 0 disables).
+	LeaderStallTimeoutMs int `json:"leader_stall_timeout_ms,omitempty"`
+	// LeaderLagBlocks & LeaderLagSec optionally trigger transfer when a slow leader falls behind a healthy peer by >= LeaderLagBlocks
+	// continuously for >= LeaderLagSec (0 = disabled by default).
+	LeaderLagBlocks uint64 `json:"leader_lag_blocks,omitempty"`
+	LeaderLagSec    int    `json:"leader_lag_sec,omitempty"`
+	// StepDownMinIntervalSec rate-limits automatic step-down per node (default 600s; < 0 disables rate limit).
+	StepDownMinIntervalSec int `json:"step_down_min_interval_sec,omitempty"`
+	// FollowerStallAlertSec triggers an escalating alert + goroutine dump if a follower stays stalled (default 300s; < 0 disables).
+	FollowerStallAlertSec int `json:"follower_stall_alert_sec,omitempty"`
 
 	// ForwardBindAddress is where this node serves the internal submit endpoint (followers POST to the leader).
 	ForwardBindAddress string `json:"forward_bind_address"`

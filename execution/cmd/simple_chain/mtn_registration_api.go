@@ -58,12 +58,27 @@ func (api *MtnAPI) registrationRelay() (*rollup.RegistrationRelay, error) {
 	return api.App.regRelay, nil
 }
 
+var (
+	raftRegEnabledFn  = raftfeed.Enabled
+	raftRegIsLeaderFn = raftfeed.IsLeader
+	raftRegForwardFn  = raftfeed.ForwardRegisterAccount
+	raftRegStatusFn   = raftfeed.ForwardRegistrationStatus
+)
+
 func toRegistrationInfo(res rollup.RegistrationResult) *RegistrationInfo {
 	info := &RegistrationInfo{Status: string(res.Status), Reason: res.Reason}
 	if res.HomeCluster != nil {
 		info.HomeCluster = "0x" + hex.EncodeToString(res.HomeCluster[:])
 	}
 	return info
+}
+
+func fromRaftRegistrationResult(res raftfeed.RegistrationStatusResult) *RegistrationInfo {
+	return &RegistrationInfo{
+		Status:      res.Status,
+		HomeCluster: res.HomeCluster,
+		Reason:      res.Reason,
+	}
 }
 
 // GetClusterIdentity returns the cluster key users register against.
@@ -183,6 +198,13 @@ func (api *MtnAPI) RegisterAccount(ctx context.Context, address common.Address, 
 	if !registrationLimiter.allow(limiterKey) {
 		return nil, errRegistrationRateLimited
 	}
+	if raftRegEnabledFn() && !raftRegIsLeaderFn() {
+		res, err := raftRegForwardFn(address, userSig)
+		if err != nil {
+			return nil, err
+		}
+		return fromRaftRegistrationResult(res), nil
+	}
 	res, err := relay.Submit(address, userSig)
 	if err != nil {
 		return nil, err
@@ -196,5 +218,11 @@ func (api *MtnAPI) GetRegistrationStatus(address common.Address) (*RegistrationI
 	if err != nil {
 		return nil, err
 	}
-	return toRegistrationInfo(relay.Status(address)), nil
+	res := relay.Status(address)
+	if res.Status == rollup.RegStatusNone && raftRegEnabledFn() && !raftRegIsLeaderFn() {
+		if fwdRes, fwdErr := raftRegStatusFn(address); fwdErr == nil {
+			return fromRaftRegistrationResult(fwdRes), nil
+		}
+	}
+	return toRegistrationInfo(res), nil
 }

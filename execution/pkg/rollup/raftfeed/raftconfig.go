@@ -40,6 +40,10 @@ func effectiveRaftConfig(rc *config.RaftConfig) (config.RaftConfig, error) {
 	def(&c.SnapshotIntervalS, 120)
 	def(&c.SnapshotThreshold, 8192)
 	def(&c.TrailingLogs, 10240)
+	def(&c.MaxUnappliedEntries, 64)
+	def(&c.LeaderStallTimeoutMs, 15000)
+	def(&c.StepDownMinIntervalSec, 600)
+	def(&c.FollowerStallAlertSec, 300)
 	if c.AdvertiseAddress == "" {
 		c.AdvertiseAddress = c.BindAddress
 	}
@@ -93,10 +97,14 @@ func effectiveRaftConfig(rc *config.RaftConfig) (config.RaftConfig, error) {
 		"heartbeat_timeout_ms": c.HeartbeatTimeoutMs, "leader_lease_timeout_ms": c.LeaderLeaseTimeoutMs,
 		"commit_timeout_ms": c.CommitTimeoutMs, "max_batch_bytes": c.MaxBatchBytes, "propose_queue_size": c.ProposeQueueSize,
 		"snapshot_interval_s": c.SnapshotIntervalS, "snapshot_threshold": c.SnapshotThreshold, "trailing_logs": c.TrailingLogs,
+		"max_unapplied_entries": c.MaxUnappliedEntries,
 	} {
 		if v <= 0 {
 			return c, fmt.Errorf("raft: %s must be > 0", name)
 		}
+	}
+	if c.MaxUnappliedEntries >= 128 {
+		return c, fmt.Errorf("raft: max_unapplied_entries (%d) must be < 128 (hashicorp/raft fsmMutateCh capacity)", c.MaxUnappliedEntries)
 	}
 	if c.MaxBatchBytes > maxForwardBody {
 		logger.Warn("⚠️ [RAFT] max_batch_bytes %d exceeds the internal forwarding cap; the effective limit is %d", c.MaxBatchBytes, maxForwardBody)

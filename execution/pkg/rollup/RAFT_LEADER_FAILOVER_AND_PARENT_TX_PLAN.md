@@ -1,5 +1,7 @@
 # Kế hoạch: Tự động Failover Raft Leader khi treo thực thi (Không Crash) & Tập trung giao dịch gửi lên Parent Chain về Leader
 
+> **STATUS: COMPLETED (2026-11-30).** Toàn bộ Phase A (no-crash leader stall failover, bounded inflight, watchdog, Tier-2 isolate) và Phase B (registration forwarding, leader-only relay drain, nonce reset) đã triển khai và kiểm thử xong. Tài liệu vận hành xem tại [RAFT_CLUSTER_RUNBOOK.md](./RAFT_CLUSTER_RUNBOOK.md).
+
 > Tài liệu này tổng hợp thiết kế và kế hoạch triển khai cho 2 hạng mục cốt lõi nhằm tăng độ sẵn sàng (HA) và giảm tranh chấp nonce trên Parent Chain đối với cụm Execution `consensus_mode = "raft"`.
 >
 > **Rev 3 (2026-11-30):** cập nhật theo nguyên tắc vận hành (**chỉ crash/exit khi phát hiện fork hoặc hỏng bất biến dữ liệu; tuyệt đối KHÔNG crash process khi node chỉ bị đứng/chậm thực thi**) và đối chiếu lại code thực tế (`block_processor_network.go`, `quorum_client.go`, `parentchain/state.go`).

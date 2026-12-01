@@ -153,7 +153,7 @@ metanode/
 | `sync/`, `snapshot/`, `pruning/`, `state_changelog/` | Peer sync data, backup/restore, state pruning, state history | 🔴 sync / 🟡 |
 | `network/`, `quic_network/`, `connection_manager/`, `node/`, `txsender/`, `transfer/` | Protobuf TCP ingress with admission/backpressure, QUIC, P2P hosts, tx client, file transfer | 🟡 |
 | `rollup/` | Deterministic rollup state machine, cross-node transfer workers, account-registry and registration relay, committee co-attestation | 🟢 isolated |
-| `rollup/raftfeed/` | `consensus_mode="raft"`: replicated `hashicorp/raft` sequencer (fsm, forward, attest, membership, state transfer) | 🟡 raft mode only |
+| `rollup/raftfeed/` | `consensus_mode="raft"`: replicated `hashicorp/raft` sequencer (fsm, forward, attest, membership, state transfer, watchdog: no-crash leader failover on execution stall / optional chronic lag, follower→leader registration forwarding) | 🟡 raft mode only |
 | `parentchain/` | Parent chain state, stores, HTTP RPC, `QuorumClient` (incl. `METHOD_REGISTER_ACCOUNTS_BATCH`: one tx registers up to 64 accounts to the sender cluster; `METHOD_SUBMIT_BLOCK_CHECKPOINTS`: Raft block checkpoint anchoring with batching up to 64 entries) | 🟢 |
 | `cross_chain/` | Root Anchor, gateway, asset registry, ceremony, relayer and `relayer_daemon/` | 🟢 |
 | `protocolparams/` | Fingerprint of execution-relevant settings; checked against genesis at startup; RPC `mtn_protocolFingerprint` | 🟢 |
@@ -247,12 +247,14 @@ metanode/
 | Lifecycle / control | Go → Rust | C ABI `start_consensus`, `register_callbacks`, `pause/resume_consensus`, `restore_from_snapshot`, `attest_payload_loss*`, `get_*_votes` | `ffi_bridge.go` → `ffi.rs` |
 | Trie / proofs | Go → Rust NOMT | C ABI (`libmtn_nomt`) | `pkg/nomt_ffi/` → `pkg/nomt_ffi/rust_lib` |
 | Raft block source | Go internal | `hashicorp/raft` → FSM → `blockIngestionQueue` (no Rust consensus); batches go to `raftfeed.Submit` | `pkg/rollup/raftfeed/` |
+| Raft follower → leader forwarding | Go ↔ Go (internal forward port) | HMAC-signed HTTP: `/raft/v1/submit` (tx batches), `/raft/v1/register` and `/raft/v1/register/status` (account registration, `307` redirect to the current leader) | `pkg/rollup/raftfeed/forward.go`, `cmd/simple_chain/mtn_registration_api.go`, `pkg/rollup/registration_relay.go` (follower hand-off) |
+| Raft leadership hooks | `raftfeed` → app | `OnBecomeLeader` (reset `QuorumClient` nonce, one-shot self-registration on Parent Chain), `AlertSink` (watchdog alerts → Telegram), `RegistrationHandler` (leader-side `RegistrationRelay`) | `pkg/rollup/raftfeed/watchdog.go`, `pkg/rollup/raftfeed/raftfeed.go`, `cmd/simple_chain/app.go` |
 | Peer sync (block data) | Go ↔ Go | QUIC + custom TCP | `pkg/network/`, `pkg/quic_network/` |
 | Consensus blocks / votes | Rust ↔ Rust | tonic gRPC | `meta-consensus/core/src/network/` |
 | Peer RPC (epoch boundary, sync) | Rust ↔ Rust | custom TCP | `peer_rpc/server.rs` ↔ `client.rs` |
 | Commit digest attestation | Rust ↔ Rust | commit votes embedded in DAG blocks | `coordination_hub.rs` ↔ `commit_vote_monitor.rs` |
 | Cross-chain settlement | Execution cluster ↔ Parent chain | HTTP REST + f+1 BLS co-attestation | `pkg/parentchain/`, `pkg/rollup/` |
-| Account registration | User → execution node (`mtn_registerAccount`) → Parent chain | RegistrationRelay: `Submit()` proposes `account_provisional` (1 committee attestation) right away, then relays single or batch `RegisterAccount` tx (`PARENT_REGISTRATION_BATCH_SIZE`); `RegistrationWorker` co-attests `account_registered` (`f+1`) | `pkg/rollup/registration_relay.go`, `pkg/rollup/worker_registration.go`, `pkg/parentchain/tx.go`; e2e: `cmd/tool/e2e_registration_cluster` |
+| Account registration | User → execution node (`mtn_registerAccount`) → Parent chain | Raft mode: a follower forwards the request to the leader and only the leader sends registration txs to the Parent Chain (`SetLeaderChecker`); a follower hands unsent requests it accepted as leader to the current leader (`SetLeaderForwarder`), and the leader adopts a watch-only provisional entry on re-submit. RegistrationRelay: `Submit()` proposes `account_provisional` (1 committee attestation) right away, then relays single or batch `RegisterAccount` tx (`PARENT_REGISTRATION_BATCH_SIZE`); `RegistrationWorker` co-attests `account_registered` (`f+1`) | `pkg/rollup/registration_relay.go`, `pkg/rollup/worker_registration.go`, `pkg/parentchain/tx.go`; e2e: `cmd/tool/e2e_registration_cluster` |
 | Provisional watch & lock co-attestation | Execution block (`AccountRegistryHandler`) → `RegistrationRelay` | Non-blocking `OnProvisionalApplied(user, txHash)` callback (via `RollupSystemHandler` → `ApplyAttestedTx`) → `EnqueueWatch` (bounded channel); orphan watches dropped only once the provisional tx is committed (tx→block mapping) without the flag; all validators track `watchOnly` entries under separate `maxWatched` capacity and co-attest `account_locked` (`f+1`, dedup via `HasPendingLockAttestation`) on conflict | `pkg/blockchain/tx_processor/rollup_system_handler.go` → `pkg/rollup/account_registry_handler.go` → `pkg/rollup/registration_relay.go`, `cmd/simple_chain/app.go` |
 | Raft checkpoint anchoring | Raft cluster leader → Parent chain | HTTP REST (`METHOD_SUBMIT_BLOCK_CHECKPOINTS`) batching up to 64 checkpoints | `pkg/rollup/worker_checkpoint.go` → `pkg/parentchain/` |
 
@@ -279,6 +281,7 @@ Always trace callers before modifying (`codegraph_impact`, fallback `grep -rn`).
 | Tx batch forwarder | `processor/tx_batch_forwarder_core.go` | Tx loss |
 | Mining / PoH | `pkg/mining/`, `pkg/poh/` | Timing regression |
 | Snapshot manager | `executor/snapshot_manager.go` | Corruption during restore |
+| Raft stall watchdog | `pkg/rollup/raftfeed/watchdog.go` | Liveness (wrong step-down / isolation, quorum loss); must only decide leadership, never dispatch |
 
 ---
 

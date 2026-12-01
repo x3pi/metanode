@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/meta-node-blockchain/meta-node/pkg/config"
 	"github.com/meta-node-blockchain/meta-node/pkg/parentchain"
 	"github.com/meta-node-blockchain/meta-node/pkg/rollup"
+	"github.com/meta-node-blockchain/meta-node/pkg/rollup/raftfeed"
 )
 
 type apiFakeParent struct {
@@ -168,4 +170,144 @@ func TestRegistrationAPI_RejectsInvalidSignatureAndReportsLoser(t *testing.T) {
 	assert.Equal(t, "REJECTED", st.Status)
 	assert.Equal(t, "0x"+common.Bytes2Hex(winner.Bytes()), st.HomeCluster)
 	assert.Equal(t, 0, h.parent.sends)
+}
+
+func TestRegistrationAPI_FollowerForwardsToLeaderAndFallbacksStatus(t *testing.T) {
+	h := newRegAPIHarness(true)
+	addr, sig, _ := h.sign(t)
+
+	origEnabled, origLeader := raftRegEnabledFn, raftRegIsLeaderFn
+	origFwd, origStatus := raftRegForwardFn, raftRegStatusFn
+	t.Cleanup(func() {
+		raftRegEnabledFn = origEnabled
+		raftRegIsLeaderFn = origLeader
+		raftRegForwardFn = origFwd
+		raftRegStatusFn = origStatus
+	})
+
+	raftRegEnabledFn = func() bool { return true }
+	raftRegIsLeaderFn = func() bool { return false }
+
+	forwarded := 0
+	raftRegForwardFn = func(a common.Address, s []byte) (raftfeed.RegistrationStatusResult, error) {
+		forwarded++
+		assert.Equal(t, addr, a)
+		assert.Equal(t, []byte(sig), s)
+		return raftfeed.RegistrationStatusResult{Status: "PENDING"}, nil
+	}
+	raftRegStatusFn = func(a common.Address) (raftfeed.RegistrationStatusResult, error) {
+		assert.Equal(t, addr, a)
+		return raftfeed.RegistrationStatusResult{Status: "PENDING", Reason: "on-leader"}, nil
+	}
+
+	info, err := h.api.RegisterAccount(context.Background(), addr, sig)
+	require.NoError(t, err)
+	assert.Equal(t, 1, forwarded)
+	assert.Equal(t, "PENDING", info.Status)
+
+	// Follower's local relay has NONE -> falls back to leader status.
+	st, err := h.api.GetRegistrationStatus(addr)
+	require.NoError(t, err)
+	assert.Equal(t, "PENDING", st.Status)
+	assert.Equal(t, "on-leader", st.Reason)
+
+	// Once follower sees local CONFIRMED flag, local status wins without overwriting.
+	h.flags.Store(addr, true)
+	st, err = h.api.GetRegistrationStatus(addr)
+	require.NoError(t, err)
+	assert.Equal(t, "CONFIRMED", st.Status)
+}
+
+type fakeSelfRegParent struct {
+	registered   bool
+	checkErr     error
+	acctErr      error
+	clusterErr   error
+	acctCalls    int
+	clusterCalls int
+}
+
+func (f *fakeSelfRegParent) GetAccountRegistry(common.Address) (cm.PublicKey, bool, error) {
+	return cm.PublicKey{}, f.registered, f.checkErr
+}
+
+func (f *fakeSelfRegParent) SendRegisterAccount(common.Address, cm.PublicKey, []byte, cm.Sign) (common.Hash, error) {
+	f.acctCalls++
+	if f.acctErr != nil {
+		return common.Hash{}, f.acctErr
+	}
+	return common.Hash{1}, nil
+}
+
+func (f *fakeSelfRegParent) SendRegisterCluster(uint64) (common.Hash, error) {
+	f.clusterCalls++
+	if f.clusterErr != nil {
+		return common.Hash{}, f.clusterErr
+	}
+	return common.Hash{2}, nil
+}
+
+func TestNodeSelfRegistrar_IndependentAndRetriesOnFailure(t *testing.T) {
+	kp := bls.GenerateKeyPair()
+
+	// 1. Account already registered -> skips SendRegisterAccount, still registers cluster once, then skips both.
+	already := &fakeSelfRegParent{registered: true}
+	r1 := &nodeSelfRegistrar{}
+	r1.ensure(already, kp.Address(), kp.PublicKey(), cm.Sign{}, 991)
+	assert.Equal(t, 0, already.acctCalls)
+	assert.Equal(t, 1, already.clusterCalls)
+	r1.ensure(already, kp.Address(), kp.PublicKey(), cm.Sign{}, 991)
+	assert.Equal(t, 0, already.acctCalls)
+	assert.Equal(t, 1, already.clusterCalls)
+
+	// 2. Partial/total failure retries only what has not succeeded yet across subsequent leadership transitions.
+	flaky := &fakeSelfRegParent{
+		registered: false,
+		acctErr:    errors.New("parent timeout"),
+		clusterErr: errors.New("parent timeout"),
+	}
+	r2 := &nodeSelfRegistrar{}
+	r2.ensure(flaky, kp.Address(), kp.PublicKey(), cm.Sign{}, 991)
+	assert.Equal(t, 1, flaky.acctCalls)
+	assert.Equal(t, 1, flaky.clusterCalls)
+
+	// Account succeeds now, cluster still fails.
+	flaky.acctErr = nil
+	r2.ensure(flaky, kp.Address(), kp.PublicKey(), cm.Sign{}, 991)
+	assert.Equal(t, 2, flaky.acctCalls)
+	assert.Equal(t, 2, flaky.clusterCalls)
+
+	// Next leader transition: account is NOT resent; only cluster retries and succeeds.
+	flaky.clusterErr = nil
+	r2.ensure(flaky, kp.Address(), kp.PublicKey(), cm.Sign{}, 991)
+	assert.Equal(t, 2, flaky.acctCalls)
+	assert.Equal(t, 3, flaky.clusterCalls)
+
+	// Once both succeeded, further transitions are no-ops.
+	r2.ensure(flaky, kp.Address(), kp.PublicKey(), cm.Sign{}, 991)
+	assert.Equal(t, 2, flaky.acctCalls)
+	assert.Equal(t, 3, flaky.clusterCalls)
+}
+
+func TestRaftReadinessStatus_OnlyUnhealthyWhenIsolatedOrFailed(t *testing.T) {
+	ok, st := raftReadinessStatus(false, true, true, true)
+	assert.True(t, ok)
+	assert.Empty(t, st)
+
+	ok, st = raftReadinessStatus(true, false, true, true)
+	assert.True(t, ok)
+	assert.Empty(t, st)
+
+	// Healthy node (even if queue saturated / electing / draining): must remain 200 OK.
+	ok, st = raftReadinessStatus(true, true, false, false)
+	assert.True(t, ok)
+	assert.Equal(t, "ok", st)
+
+	ok, st = raftReadinessStatus(true, true, true, false)
+	assert.False(t, ok)
+	assert.Equal(t, "isolated", st)
+
+	ok, st = raftReadinessStatus(true, true, false, true)
+	assert.False(t, ok)
+	assert.Equal(t, "failed", st)
 }

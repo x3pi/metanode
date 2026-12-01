@@ -58,7 +58,7 @@ Sau khi chạy xong:
 ## 6. Việc còn mở
 - Chưa có bản đo trên cluster thật/đa máy.
 - Bài Chaos Rolling Restart từng có 1 lần FAIL do halt mất payload (chưa chứng minh là không liên quan; 1 lần chạy lại PASS). Nếu lặp lại thì bisect với `69c2f28b`.
-- Bảng audit `ErrEstimateHit` theo từng lời gọi nằm ở `execution/pkg/rollup/NEXT_STEPS_PLAN.md` mục N0.5.
+- Bảng audit `ErrEstimateHit` theo từng lời gọi trước đây nằm ở ~~`execution/pkg/rollup/NEXT_STEPS_PLAN.md`~~ mục N0.5 (tài liệu kế hoạch cũ đã được xoá).
 
 ## 8. Bổ sung: hard fork `StorageRoot` của contract storage NOMT (PR `fix/nomt-storage-atomicity`)
 Khác với các bản sửa Block-STM ở trên (làm kết quả *tất định*), bản sửa contract storage NOMT **đổi chủ đích cách gán `StorageRoot`**: mọi hợp đồng bị đụng trong một block nhận **cùng một root cuối** của cây dùng chung; code cũ gán cho mỗi hợp đồng root ngay sau phiên của riêng nó (theo thứ tự địa chỉ). Với cùng workload, `account_states_root` và hash block khác nhau từ block 2 (hợp đồng hệ thống `0x…1002` bị đụng ở hầu như mọi block).

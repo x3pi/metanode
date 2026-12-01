@@ -259,6 +259,117 @@ func LeaderID() string {
 	return ""
 }
 
+// Isolated reports whether this node isolated itself from Raft after an unrecoverable leader stall.
+func Isolated() bool {
+	if n := cluster.Load(); n != nil {
+		return n.Isolated()
+	}
+	return false
+}
+
+// Failed reports whether this node stopped participating after an unrecoverable FSM or storage failure.
+func Failed() bool {
+	if n := cluster.Load(); n != nil {
+		return n.Failed()
+	}
+	return false
+}
+
+// Sentinel errors returned by RegistrationHandler implementations for HTTP status classification.
+var (
+	ErrRegistrationBusy = errors.New("registration handler busy")
+)
+
+// RegistrationStatusResult mirrors the status payload returned by the leader's RegistrationRelay
+// without introducing a package import cycle between rollup and raftfeed.
+type RegistrationStatusResult struct {
+	Status      string `json:"status"`
+	HomeCluster string `json:"home_cluster,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// RegistrationHandler handles forwarded account registration requests on the Raft leader.
+type RegistrationHandler interface {
+	Submit(addr common.Address, userSig []byte) (RegistrationStatusResult, error)
+	Status(addr common.Address) RegistrationStatusResult
+}
+
+var (
+	hooksMu              sync.RWMutex
+	globalRegHandler     RegistrationHandler
+	globalOnBecomeLeader func()
+	globalAlertSink      func(string)
+)
+
+// SetRegistrationHandler registers the handler used by the leader to serve forwarded registration requests.
+func SetRegistrationHandler(h RegistrationHandler) {
+	hooksMu.Lock()
+	globalRegHandler = h
+	hooksMu.Unlock()
+}
+
+func getRegistrationHandler() RegistrationHandler {
+	hooksMu.RLock()
+	h := globalRegHandler
+	hooksMu.RUnlock()
+	return h
+}
+
+// SetOnBecomeLeader registers a hook invoked on transitions into the Raft leader role.
+func SetOnBecomeLeader(fn func()) {
+	hooksMu.Lock()
+	globalOnBecomeLeader = fn
+	hooksMu.Unlock()
+}
+
+func getOnBecomeLeader() func() {
+	hooksMu.RLock()
+	fn := globalOnBecomeLeader
+	hooksMu.RUnlock()
+	return fn
+}
+
+// SetAlertSink registers an operator alert callback (e.g. Telegram) for Raft watchdog events.
+func SetAlertSink(fn func(string)) {
+	hooksMu.Lock()
+	globalAlertSink = fn
+	hooksMu.Unlock()
+}
+
+func getAlertSink() func(string) {
+	hooksMu.RLock()
+	fn := globalAlertSink
+	hooksMu.RUnlock()
+	return fn
+}
+
+// ForwardRegisterAccount forwards a registration request from a follower to the active Raft leader.
+func ForwardRegisterAccount(addr common.Address, userSig []byte) (RegistrationStatusResult, error) {
+	n := cluster.Load()
+	if n == nil {
+		return RegistrationStatusResult{}, errors.New("raft cluster is not running")
+	}
+	return n.ForwardRegisterAccount(addr, userSig)
+}
+
+// HandOffRegisterAccount hands a registration request to a remote Raft leader; it never handles it locally.
+func HandOffRegisterAccount(addr common.Address, userSig []byte) (RegistrationStatusResult, error) {
+	n := cluster.Load()
+	if n == nil {
+		return RegistrationStatusResult{}, errors.New("raft cluster is not running")
+	}
+	return n.HandOffRegisterAccount(addr, userSig)
+}
+
+// ForwardRegistrationStatus queries the active Raft leader for an address's registration status.
+func ForwardRegistrationStatus(addr common.Address) (RegistrationStatusResult, error) {
+	n := cluster.Load()
+	if n == nil {
+		return RegistrationStatusResult{}, errors.New("raft cluster is not running")
+	}
+	return n.ForwardRegistrationStatus(addr)
+}
+
 func (f *Feeder) run() {
 	defer close(f.done)
 	defer f.running.Store(false)

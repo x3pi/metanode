@@ -2,6 +2,7 @@ package rollup
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -1071,4 +1072,333 @@ func TestRegistrationRelay_GeneralParentRejection_ReportsFailureAndRetries(t *te
 	h.parent.mu.Lock()
 	assert.Contains(t, h.parent.failedReports, txHash, "ReportTxFailure must be called for ALL rejected transactions, not just errCode=103")
 	h.parent.mu.Unlock()
+}
+
+func TestRegistrationRelay_FollowerDoesNotSendToParent_WatchOnlyStillRuns(t *testing.T) {
+	h := newRelayHarness()
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	// 1. Owned request queued on a follower must stay queued and never submit to Parent Chain while !isLeader.
+	user, sig := h.userSig(t)
+	res, err := h.relay.Submit(user, sig)
+	require.NoError(t, err)
+	assert.Equal(t, RegStatusPending, res.Status)
+
+	// 2. Provisional watch-only reconciliation must STILL run on followers so cross-cluster locks reach quorum.
+	watchedUser := common.HexToAddress("0xdeadbeef00000000000000000000000000000001")
+	otherCluster := bls.GenerateKeyPair().PublicKey()
+	h.parent.mu.Lock()
+	h.parent.registry[watchedUser] = otherCluster
+	h.parent.mu.Unlock()
+
+	var lockMu sync.Mutex
+	var lockedUsers []common.Address
+	h.relay.SetLockProposer(func(u common.Address, home cm.PublicKey) error {
+		lockMu.Lock()
+		lockedUsers = append(lockedUsers, u)
+		lockMu.Unlock()
+		return nil
+	})
+	h.relay.EnqueueWatch(watchedUser, common.HexToHash("0xabc1"))
+
+	h.relay.ProcessBatch()
+
+	h.parent.mu.Lock()
+	assert.Empty(t, h.parent.sends, "follower must not send registration txs to Parent Chain")
+	h.parent.mu.Unlock()
+
+	lockMu.Lock()
+	assert.Contains(t, lockedUsers, watchedUser, "watchOnly lock reconciliation must still run on followers")
+	lockMu.Unlock()
+
+	// 3. Once promoted to leader, the next ProcessBatch drains the held queue and submits to Parent Chain.
+	isLeader.Store(true)
+	h.relay.ProcessBatch()
+
+	h.parent.mu.Lock()
+	require.Len(t, h.parent.sends, 1, "promoted leader must send the queued registration")
+	assert.Equal(t, user, h.parent.sends[0].user)
+	h.parent.mu.Unlock()
+}
+
+// TestRegistrationRelay_FollowerLoadsWatchOnlyFromStore verifies that a follower (canSend=false) still
+// loads watchOnly entries from the durable store into memory via loadStoreIfNeeded. This is required so
+// every validator can co-sign account locks (quorum f+1 requirement), regardless of leader status.
+func TestRegistrationRelay_FollowerLoadsWatchOnlyFromStore(t *testing.T) {
+	kv := NewMemoryKVStore()
+	store := NewKVRelayStore(kv)
+	watchedUser := common.HexToAddress("0xdeadbeef00000000000000000000000000000002")
+
+	// Pre-populate the store with a watchOnly entry that won't fit in memory on startup.
+	rec := &RelayRecord{User: watchedUser, WatchOnly: true, Status: RegStatusProvisional}
+	require.NoError(t, store.Put(rec))
+
+	h := newRelayHarness()
+	// Restrict memory so the entry stays only in the store initially.
+	h.relay.maxWatched = 0
+	require.NoError(t, h.relay.SetStore(store))
+
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	// Increase maxWatched so there is room now, then run a tick.
+	h.relay.maxWatched = 10
+	h.relay.ProcessBatch()
+
+	// The watchOnly entry should now be in memory even though the node is a follower.
+	h.relay.mu.Lock()
+	_, ok := h.relay.entries[watchedUser]
+	h.relay.mu.Unlock()
+	assert.True(t, ok, "follower must load watchOnly entry from store into memory (needed for co-signing)")
+
+	// And still nothing was sent to Parent Chain.
+	h.parent.mu.Lock()
+	assert.Empty(t, h.parent.sends, "follower must not submit registrations to Parent Chain")
+	h.parent.mu.Unlock()
+}
+
+// TestRegistrationRelay_SubmitProvisionalNoOwnedEntryCreatesEntry verifies that when a node becomes
+// leader and the account is already provisional on-chain but the previous leader's owned entry was not
+// replicated, Submit() creates a new owned entry and enqueues it rather than returning PROVISIONAL and
+// leaving the account stuck.
+func TestRegistrationRelay_SubmitProvisionalNoOwnedEntryCreatesEntry(t *testing.T) {
+	h := newRelayHarness()
+	user, sig := h.userSig(t)
+
+	// Mark the account as provisional on-chain (simulates: previous leader sent provisional tx).
+	var provMu sync.Mutex
+	provisionalAccounts := map[common.Address]bool{}
+	h.relay.SetProvisionalChecker(func(a common.Address) bool {
+		provMu.Lock()
+		defer provMu.Unlock()
+		return provisionalAccounts[a]
+	})
+	provMu.Lock()
+	provisionalAccounts[user] = true
+	provMu.Unlock()
+
+	// No owned entry in memory (leader changed, previous entry lost).
+	h.relay.mu.Lock()
+	_, exists := h.relay.entries[user]
+	h.relay.mu.Unlock()
+	require.False(t, exists, "precondition: no owned entry exists")
+
+	// Submit on the new leader.
+	res, err := h.relay.Submit(user, sig)
+	require.NoError(t, err)
+
+	// Should not short-circuit to PROVISIONAL without creating an owned entry.
+	h.relay.mu.Lock()
+	e, exists := h.relay.entries[user]
+	ownedCreated := exists && !e.watchOnly
+	h.relay.mu.Unlock()
+
+	assert.True(t, ownedCreated, "Submit must create an owned entry when account is provisional but no owned entry exists")
+	// Status can be PROVISIONAL or PENDING — both mean the new leader is tracking it.
+	assert.True(t, res.Status == RegStatusProvisional || res.Status == RegStatusPending,
+		"expected PROVISIONAL or PENDING, got %s", res.Status)
+}
+
+// TestRegistrationRelay_SubmitAdoptsWatchOnlyProvisional covers the leader-change case: every validator holds a
+// watch-only entry once account_provisional executes, so a re-submit on the new leader must turn that entry into an
+// owned request and send it to the Parent Chain instead of answering PROVISIONAL forever.
+func TestRegistrationRelay_SubmitAdoptsWatchOnlyProvisional(t *testing.T) {
+	h := newRelayHarness()
+	h.relay.SetStore(NewKVRelayStore(NewMemoryKVStore()))
+	user, sig := h.userSig(t)
+	h.relay.SetProvisionalChecker(func(a common.Address) bool { return a == user })
+	h.relay.Watch(user, common.Hash{1})
+
+	res, err := h.relay.Submit(user, sig)
+	require.NoError(t, err)
+	assert.Equal(t, RegStatusProvisional, res.Status)
+
+	h.relay.mu.Lock()
+	e := h.relay.entries[user]
+	require.NotNil(t, e)
+	assert.False(t, e.watchOnly, "watch-only entry must be adopted as an owned request")
+	assert.Equal(t, sig, e.userSig)
+	h.relay.mu.Unlock()
+
+	for i := 0; i < 5 && h.parent.sendCount() == 0; i++ {
+		h.relay.ProcessBatch()
+	}
+	require.Equal(t, 1, h.parent.sendCount(), "the new leader must send the adopted request to the Parent Chain")
+	h.parent.mu.Lock()
+	assert.Equal(t, user, h.parent.sends[0].user)
+	h.parent.mu.Unlock()
+
+	// A second submit while the owned request is in flight is idempotent.
+	_, err = h.relay.Submit(user, sig)
+	require.NoError(t, err)
+	h.relay.ProcessBatch()
+	assert.Equal(t, 1, h.parent.sendCount())
+}
+
+// TestRegistrationRelay_FollowerHandsOffUnsentRequests: a node that accepted requests as leader but lost leadership
+// before sending them re-submits them to the new leader without any user action, then keeps only a watch-only copy
+// (provisional accounts, needed for lock co-signing) or nothing (not yet provisional).
+func TestRegistrationRelay_FollowerHandsOffUnsentRequests(t *testing.T) {
+	h := newRelayHarness()
+	store := NewKVRelayStore(NewMemoryKVStore())
+	require.NoError(t, h.relay.SetStore(store))
+	provUser, provSig := h.userSig(t)
+	pendUser, pendSig := h.userSig(t)
+	var prov sync.Map
+	h.relay.SetProvisionalChecker(func(a common.Address) bool { _, ok := prov.Load(a); return ok })
+
+	var isLeader atomic.Bool
+	isLeader.Store(true)
+	h.relay.SetLeaderChecker(isLeader.Load)
+	var fwdMu sync.Mutex
+	forwarded := map[common.Address][]byte{}
+	var fwdErr atomic.Bool
+	h.relay.SetLeaderForwarder(func(u common.Address, s []byte) error {
+		if fwdErr.Load() {
+			return errors.New("no leader")
+		}
+		fwdMu.Lock()
+		forwarded[u] = s
+		fwdMu.Unlock()
+		return nil
+	})
+
+	// Accepted while leader, then leadership is lost before ProcessBatch sends anything.
+	_, err := h.relay.Submit(provUser, provSig)
+	require.NoError(t, err)
+	_, err = h.relay.Submit(pendUser, pendSig)
+	require.NoError(t, err)
+	prov.Store(provUser, true)
+	isLeader.Store(false)
+
+	// Leader unreachable: nothing is lost, nothing is sent.
+	fwdErr.Store(true)
+	h.relay.ProcessBatch()
+	h.relay.mu.Lock()
+	require.Len(t, h.relay.entries, 2)
+	for _, e := range h.relay.entries {
+		assert.False(t, e.watchOnly)
+	}
+	h.relay.mu.Unlock()
+
+	fwdErr.Store(false)
+	h.relay.ProcessBatch()
+
+	fwdMu.Lock()
+	assert.Equal(t, provSig, forwarded[provUser])
+	assert.Equal(t, pendSig, forwarded[pendUser])
+	fwdMu.Unlock()
+	assert.Equal(t, 0, h.parent.sendCount(), "a follower never sends to the Parent Chain")
+
+	h.relay.mu.Lock()
+	pe := h.relay.entries[provUser]
+	require.NotNil(t, pe)
+	assert.True(t, pe.watchOnly, "provisional account stays watched for lock co-signing")
+	assert.Nil(t, pe.userSig)
+	_, stillPending := h.relay.entries[pendUser]
+	assert.False(t, stillPending, "non-provisional request is owned by the leader now")
+	h.relay.mu.Unlock()
+
+	recs, err := store.ScanAll()
+	require.NoError(t, err)
+	byUser := map[common.Address]*RelayRecord{}
+	for _, r := range recs {
+		byUser[r.User] = r
+	}
+	require.Contains(t, byUser, provUser)
+	assert.True(t, byUser[provUser].WatchOnly)
+	assert.NotContains(t, byUser, pendUser)
+
+	// Already handed off: no repeated forwarding.
+	fwdMu.Lock()
+	forwarded = map[common.Address][]byte{}
+	fwdMu.Unlock()
+	h.relay.ProcessBatch()
+	fwdMu.Lock()
+	assert.Empty(t, forwarded)
+	fwdMu.Unlock()
+}
+
+// TestRegistrationRelay_HandOffKeepsRequestWhenBecomingLeader: if this node becomes leader while handing off (the
+// forwarder then reports success without any remote node owning the request), the owned request must be kept and
+// sent by this node, never dropped.
+func TestRegistrationRelay_HandOffKeepsRequestWhenBecomingLeader(t *testing.T) {
+	for _, provisional := range []bool{false, true} {
+		t.Run(fmt.Sprintf("provisional=%v", provisional), func(t *testing.T) {
+			h := newRelayHarness()
+			store := NewKVRelayStore(NewMemoryKVStore())
+			require.NoError(t, h.relay.SetStore(store))
+			user, sig := h.userSig(t)
+			var prov atomic.Bool
+			h.relay.SetProvisionalChecker(func(a common.Address) bool { return a == user && prov.Load() })
+			var isLeader atomic.Bool
+			isLeader.Store(true)
+			h.relay.SetLeaderChecker(isLeader.Load)
+
+			_, err := h.relay.Submit(user, sig)
+			require.NoError(t, err)
+			prov.Store(provisional)
+			isLeader.Store(false)
+			// Leadership comes back during the hand-off call, which then "succeeds" locally.
+			h.relay.SetLeaderForwarder(func(common.Address, []byte) error {
+				isLeader.Store(true)
+				return nil
+			})
+			h.relay.ProcessBatch()
+
+			h.relay.mu.Lock()
+			e, ok := h.relay.entries[user]
+			require.True(t, ok, "owned request must not be dropped")
+			assert.False(t, e.watchOnly, "owned request must not be downgraded")
+			assert.Equal(t, sig, e.userSig)
+			h.relay.mu.Unlock()
+			recs, err := store.ScanAll()
+			require.NoError(t, err)
+			require.Len(t, recs, 1)
+			assert.False(t, recs[0].WatchOnly)
+
+			for i := 0; i < 5 && h.parent.sendCount() == 0; i++ {
+				h.relay.ProcessBatch()
+			}
+			require.Equal(t, 1, h.parent.sendCount(), "the node that is leader again must send the request")
+			h.parent.mu.Lock()
+			assert.Equal(t, sig, h.parent.sends[0].userSig)
+			h.parent.mu.Unlock()
+		})
+	}
+}
+
+// TestRegistrationRelay_HandedOffAddressLeftInQueueIsNotSent: hand-off downgrades a provisional request to watch-only
+// while its address may still sit in r.queue. If this node leads again before the Parent has the record, draining
+// that stale queue item must not send a registration with an empty userSig.
+func TestRegistrationRelay_HandedOffAddressLeftInQueueIsNotSent(t *testing.T) {
+	h := newRelayHarness()
+	user, sig := h.userSig(t)
+	h.relay.SetProvisionalChecker(func(a common.Address) bool { return a == user })
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+	h.relay.SetLeaderForwarder(func(common.Address, []byte) error { return nil })
+
+	// An owned, queued, unsent request (accepted while leader).
+	h.relay.mu.Lock()
+	e := &relayEntry{user: user, userSig: append([]byte(nil), sig...), status: RegStatusPending, createdAt: time.Now()}
+	h.relay.entries[user] = e
+	require.True(t, h.relay.enqueueLocked(e))
+	h.relay.mu.Unlock()
+
+	h.relay.ProcessBatch() // follower: hands off, entry becomes watch-only, address stays in r.queue
+	h.relay.mu.Lock()
+	require.True(t, h.relay.entries[user].watchOnly)
+	h.relay.mu.Unlock()
+	require.Equal(t, 1, len(h.relay.queue), "precondition: stale address still queued")
+
+	isLeader.Store(true)
+	for i := 0; i < 5; i++ {
+		h.relay.ProcessBatch()
+	}
+	assert.Equal(t, 0, h.parent.sendCount(), "a watch-only entry must never be sent to the Parent Chain")
 }

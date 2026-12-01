@@ -53,7 +53,7 @@ func entry(t *testing.T, idx, ts uint64, batch []byte, count uint32) *raft.Log {
 	return &raft.Log{Index: idx, Type: raft.LogCommand, Data: data}
 }
 
-func marshalBlock(t *testing.T, b *pb.ExecutableBlock) []byte {
+func marshalBlock(t testing.TB, b *pb.ExecutableBlock) []byte {
 	t.Helper()
 	out, err := proto.MarshalOptions{Deterministic: true}.Marshal(b)
 	if err != nil {
