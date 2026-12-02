@@ -91,6 +91,7 @@ func isSystemCallContract(to common.Address) bool {
 func buildEthCallInputHash(tx mt_types.Transaction) common.Hash {
 	h := sha256.New()
 	var u64 [8]byte
+	h.Write(tx.ProtoHash().Bytes())
 	h.Write(tx.Hash().Bytes())
 	h.Write(tx.FromAddress().Bytes())
 	h.Write(tx.ToAddress().Bytes())
@@ -108,6 +109,12 @@ func buildEthCallInputHash(tx mt_types.Transaction) common.Hash {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})
+	}
+	rel := tx.RelatedAddresses()
+	binary.BigEndian.PutUint64(u64[:], uint64(len(rel)))
+	h.Write(u64[:])
+	for _, addr := range rel {
+		h.Write(addr.Bytes())
 	}
 	if tx.IsCallContract() && tx.CallData() != nil {
 		in := tx.CallData().Input()
@@ -150,11 +157,17 @@ func (c *ethCallCache) put(key ethCallCacheKey, entry ethCallCacheEntry, isLates
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if isLatest && (key.blockNum > c.latestBlockNum || (key.blockNum == c.latestBlockNum && key.stateRoot != c.latestStateRoot)) {
-		clear(c.entries)
-		c.totalBytes = 0
-		c.latestBlockNum = key.blockNum
-		c.latestStateRoot = key.stateRoot
+	if isLatest {
+		if key.blockNum < c.latestBlockNum {
+			// Slow call finished after a newer block already became latest: don't waste cache budget.
+			return
+		}
+		if key.blockNum > c.latestBlockNum || (key.blockNum == c.latestBlockNum && key.stateRoot != c.latestStateRoot) {
+			clear(c.entries)
+			c.totalBytes = 0
+			c.latestBlockNum = key.blockNum
+			c.latestStateRoot = key.stateRoot
+		}
 	}
 
 	if old, exists := c.entries[key]; exists {

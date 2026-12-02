@@ -252,3 +252,47 @@ func TestIsSystemCallContract(t *testing.T) {
 	assert.True(t, isSystemCallContract(utils.GetAddressSelector(mt_common.IDENTIFIER_STAKE)))
 	assert.False(t, isSystemCallContract(common.HexToAddress("0x1234567890abcdef1234567890abcdef12345678")))
 }
+
+func TestEthCallCache_SkipsStaleLatestPut(t *testing.T) {
+	c := newEthCallCache(1<<20, 64<<10)
+
+	newKey := ethCallCacheKey{
+		stateRoot: common.HexToHash("0x02"),
+		blockNum:  200,
+		inputHash: common.HexToHash("0xaa"),
+	}
+	c.put(newKey, ethCallCacheEntry{data: []byte("block-200")}, true)
+
+	// Slow latest call from block 199 finishes after block 200 is already latest: must be ignored.
+	staleKey := ethCallCacheKey{
+		stateRoot: common.HexToHash("0x01"),
+		blockNum:  199,
+		inputHash: common.HexToHash("0xbb"),
+	}
+	c.put(staleKey, ethCallCacheEntry{data: []byte("block-199")}, true)
+
+	_, ok := c.get(staleKey)
+	assert.False(t, ok, "stale latest result (blockNum < latestBlockNum) must not be cached")
+
+	e, ok := c.get(newKey)
+	assert.True(t, ok)
+	assert.Equal(t, []byte("block-200"), e.data)
+}
+
+func TestEthCallCache_InputHashCoversProtoFieldsWithSameHash(t *testing.T) {
+	from := common.HexToAddress("0x1111")
+	to := common.HexToAddress("0x2222")
+	cd, _ := transaction.NewCallData([]byte{0xaa, 0xbb, 0xcc, 0xdd}).Marshal()
+
+	// Two transactions sharing the same RawEnvelope (so Hash() is identical) but different
+	// GasTipCap / ProtoHash must still produce distinct cache input hashes.
+	tx1 := transaction.NewTransaction(from, to, big.NewInt(0), 100000, 1, 0, cd, nil, common.Hash{}, common.Hash{}, 1, 991).(*transaction.Transaction)
+	tx2 := transaction.NewTransaction(from, to, big.NewInt(0), 100000, 1, 0, cd, nil, common.Hash{}, common.Hash{}, 1, 991).(*transaction.Transaction)
+	tx1.SetRawEnvelope([]byte{0x01, 0x02, 0x03})
+	tx2.SetRawEnvelope([]byte{0x01, 0x02, 0x03})
+	tx1.SetAuthorizationList([]*mt_proto.SetCodeAuthorization{{Address: common.HexToAddress("0x3333").Bytes(), Nonce: 1}})
+	tx2.SetAuthorizationList([]*mt_proto.SetCodeAuthorization{{Address: common.HexToAddress("0x4444").Bytes(), Nonce: 2}})
+
+	require.Equal(t, tx1.Hash(), tx2.Hash(), "precondition: Hash() is identical for shared RawEnvelope")
+	assert.NotEqual(t, buildEthCallInputHash(tx1), buildEthCallInputHash(tx2), "ProtoHash must distinguish proto fields even when RawEnvelope Hash() matches")
+}
