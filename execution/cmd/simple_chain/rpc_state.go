@@ -46,19 +46,24 @@ func (api *MetaAPI) Call(ctx context.Context, rawInput json.RawMessage, blockNrO
 
 	go api.processCallRequest(ctx, rawInput, *blockNrOrHash, resultChan)
 
-	// Chờ kết quả từ goroutine
-	result := <-resultChan
-	if result.Rs != nil && result.Rs.Exception() == mt_proto.EXCEPTION_ERR_EXECUTION_REVERTED {
-		return nil, newRevertError(result.Result)
+	// Chờ kết quả từ goroutine (tôn trọng ctx.Done để không treo nếu client hủy)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-resultChan:
+		if result.Reverted || (result.Rs != nil && result.Rs.Exception() == mt_proto.EXCEPTION_ERR_EXECUTION_REVERTED) {
+			return nil, newRevertError(result.Result)
+		}
+		return result.Result, result.Error
 	}
-	return result.Result, result.Error
 }
 
 // CallResult struct to hold the result and error
 type CallResult struct {
-	Result hexutil.Bytes
-	Error  error
-	Rs     mt_types.ExecuteSCResult
+	Result   hexutil.Bytes
+	Error    error
+	Rs       mt_types.ExecuteSCResult
+	Reverted bool
 }
 
 // processCallRequest handles the call request concurrently
@@ -166,12 +171,37 @@ func (api *MetaAPI) processCallRequest(ctx context.Context, rawInput json.RawMes
 		isLatest = true // Default is latest
 	}
 
+	var header mt_types.BlockHeader
 	if isLatest {
-		// Fast path: Use in-memory state (avoids missing trie nodes during PebbleDB async flush)
-		rs, err = api.App.transactionProcessor.ProcessTransactionOffChain(txM)
+		// Resolve header once at Call so the cache key and off-chain execution always see the exact
+		// same committed block state (eliminating the race between reading header and executing).
+		if api.App != nil && api.App.chainState != nil {
+			if headerPtr := api.App.chainState.GetcurrentBlockHeader(); headerPtr != nil && *headerPtr != nil {
+				header = *headerPtr
+			}
+		}
+		if header == nil && api.App != nil && api.App.blockProcessor != nil {
+			if currentBlock := api.App.blockProcessor.GetLastBlock(); currentBlock != nil {
+				header = currentBlock.Header()
+			}
+		}
+		if header == nil || isSystemCallContract(txM.ToAddress()) {
+			rs, err = api.App.transactionProcessor.ProcessTransactionOffChain(txM)
+			if err != nil {
+				logger.Warn("Error processing transaction:", err)
+				resultChan <- CallResult{Result: common.FromHex("0x00"), Error: err}
+				return
+			}
+			if rs == nil {
+				logger.Warn("ExecuteSCResult is nil")
+				resultChan <- CallResult{Result: common.FromHex("0x00"), Error: errors.New("ExecuteSCResult is nil, cannot process call")}
+				return
+			}
+			resultChan <- CallResult{Result: rs.Return(), Error: nil, Rs: rs}
+			return
+		}
 	} else {
 		// Slow path: Load specific historical block and state root
-		var header mt_types.BlockHeader
 		lastBlockNum := storage.GetLastBlockNumber()
 		if lastBlockNum > 0 {
 			hash, ok := blockchain.GetBlockChainInstance().GetBlockHashByNumber(lastBlockNum)
@@ -208,25 +238,40 @@ func (api *MetaAPI) processCallRequest(ctx context.Context, rawInput json.RawMes
 			resultChan <- CallResult{Result: common.FromHex("0x00"), Error: errors.New("header not found for the requested block")}
 			return
 		}
-		stateRoot := header.AccountStatesRoot()
-		rs, err = api.App.transactionProcessor.ProcessTransactionOffChainWithState(txM, stateRoot, header)
+		if isSystemCallContract(txM.ToAddress()) {
+			stateRoot := header.AccountStatesRoot()
+			rs, err = api.App.transactionProcessor.ProcessTransactionOffChainWithState(txM, stateRoot, header)
+			if err != nil {
+				logger.Warn("Error processing transaction:", err)
+				resultChan <- CallResult{Result: common.FromHex("0x00"), Error: err}
+				return
+			}
+			if rs == nil {
+				logger.Warn("ExecuteSCResult is nil")
+				resultChan <- CallResult{Result: common.FromHex("0x00"), Error: errors.New("ExecuteSCResult is nil, cannot process call")}
+				return
+			}
+			resultChan <- CallResult{Result: rs.Return(), Error: nil, Rs: rs}
+			return
+		}
 	}
 
+	stateRoot := header.AccountStatesRoot()
+	cacheKey := ethCallCacheKey{
+		stateRoot: stateRoot,
+		blockNum:  header.BlockNumber(),
+		timestamp: header.TimeStamp(),
+		inputHash: buildEthCallInputHash(txM),
+	}
+	entry, err := api.getCallCache().execOrGet(ctx, cacheKey, isLatest, func() (mt_types.ExecuteSCResult, error) {
+		return api.App.transactionProcessor.ProcessTransactionOffChainWithState(txM, stateRoot, header)
+	})
 	if err != nil {
 		logger.Warn("Error processing transaction:", err)
 		resultChan <- CallResult{Result: common.FromHex("0x00"), Error: err}
 		return
 	}
-	// Trả kết quả khi thành công
-	// Kiểm tra xem rs có phải là nil không trước khi gọi Return()
-	if rs == nil {
-		logger.Warn("ExecuteSCResult is nil")
-		resultChan <- CallResult{Result: common.FromHex("0x00"), Error: errors.New("ExecuteSCResult is nil, cannot process call")}
-		return
-	}
-
-	// Trả kết quả khi thành công
-	resultChan <- CallResult{Result: rs.Return(), Error: nil, Rs: rs}
+	resultChan <- CallResult{Result: entry.data, Error: nil, Reverted: entry.reverted}
 }
 
 func (api *MetaAPI) GetBalance(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (*hexutil.Big, error) {
