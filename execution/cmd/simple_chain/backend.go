@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -119,6 +120,17 @@ type MetaAPI struct {
 	cachedGasPrice       *hexutil.Big // Hardcoded value — set once at init
 	cachedMaxPriorityFee *hexutil.Big // Hardcoded value — set once at init
 	blockGasCache        *lru.Cache[common.Hash, *BlockGasInfo]
+	callCache            *ethCallCache
+	callCacheOnce        sync.Once
+}
+
+func (api *MetaAPI) getCallCache() *ethCallCache {
+	api.callCacheOnce.Do(func() {
+		if api.callCache == nil {
+			api.callCache = newEthCallCache(defaultEthCallCacheMaxBytes, defaultEthCallCacheMaxEntry)
+		}
+	})
+	return api.callCache
 }
 
 // initCaches pre-computes values that never change or change rarely.
@@ -139,6 +151,7 @@ func (api *MetaAPI) initCaches() {
 	if gasCache, err := lru.New[common.Hash, *BlockGasInfo](2048); err == nil {
 		api.blockGasCache = gasCache
 	}
+	api.getCallCache()
 }
 
 // decodeHash parses a hex-encoded 32-byte hash. The input may optionally
