@@ -654,14 +654,22 @@ impl<C: NetworkClient> CommitSyncer<C> {
         // is already fully caught up (lag=0). Since no fetch-results arrive,
         // handle_fetch_result never calls dag_caught_up(). We must advance the
         // barrier here periodically when lag=0 to prevent a permanent stall.
-        if !input.recovery_barrier_can_propose && input.lag == 0 && input.quorum_commit > 0 {
+        if !input.recovery_barrier_can_propose
+            && input.lag == 0
+            && (input.quorum_commit > 0 || input.is_single_validator)
+        {
             // CRITICAL FIX: If lag is 0, our DAG is perfectly synced with the network.
             // For a normal restart, our local LeaderSchedule is already correct.
             // BUT if schedule_recovery_pending is TRUE, we restored from a snapshot
             // AND failed to fetch baseline reputation scores from peers. We MUST NOT bypass
             // ScheduleVerifying, because our LeaderSchedule is default/stale. We must stay in
             // ScheduleVerifying until we process 300 commits to naturally rebuild it.
-            if !input.schedule_recovery_pending {
+            // Single-validator committees have no peers and only one possible leader, so
+            // pre-verify immediately to avoid an unbreakable CatchingUp deadlock.
+            if !input.schedule_recovery_pending || input.is_single_validator {
+                if input.is_single_validator && input.schedule_recovery_pending {
+                    self.coordination_hub.set_schedule_recovery_pending(false);
+                }
                 self.coordination_hub
                     .recovery_barrier()
                     .set_schedule_pre_verified();
@@ -1914,6 +1922,10 @@ impl<C: NetworkClient> CommitSyncer<C> {
         // CONCURRENTLY and takes the first success, so one attempt's cost is
         // bounded by a single 5s timeout regardless of committee size. With
         // that fixed, the ORIGINAL "30s" intent is honest again as documented.
+        if self.inner.context.committee.size() <= 1 {
+            return;
+        }
+
         const MAX_BASELINE_ATTEMPTS: u32 = 5; // 5 × (5s timeout + 1s backoff) = 30s real worst case
         let mut baseline_attempt: u32 = 0;
 

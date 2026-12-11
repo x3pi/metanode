@@ -96,11 +96,42 @@ pub async fn build_committee_from_validator_info_list(
     build_committee_from_validator_list(validators.to_vec(), epoch)
 }
 
+fn maybe_filter_single_node(
+    validators: Vec<crate::node::executor_client::proto::ValidatorInfo>,
+) -> Vec<crate::node::executor_client::proto::ValidatorInfo> {
+    if let Ok(val) = std::env::var("SINGLE_NODE_DEBUG") {
+        let target_name = if val.starts_with("node-") {
+            val
+        } else {
+            "node-0".to_string()
+        };
+        let filtered: Vec<_> = validators
+            .iter()
+            .filter(|v| v.name == target_name)
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            info!(
+                "🔧 SINGLE_NODE_DEBUG: Filtered committee ({} -> 1) to single validator '{}'",
+                validators.len(),
+                target_name
+            );
+            return filtered;
+        }
+        warn!(
+            "⚠️ SINGLE_NODE_DEBUG: Target validator '{}' not found in {} validators, keeping full list",
+            target_name,
+            validators.len()
+        );
+    }
+    validators
+}
+
 pub fn build_committee_from_validator_list(
     validators: Vec<crate::node::executor_client::proto::ValidatorInfo>,
     epoch: u64,
 ) -> Result<Committee> {
-    let mut sorted_validators: Vec<_> = validators.into_iter().collect();
+    let mut sorted_validators: Vec<_> = maybe_filter_single_node(validators).into_iter().collect();
     // CRITICAL FIX: Sort by authority_key (BLS public key) for DETERMINISTIC ordering
     // The keys are already raw bytes from the updated protobuf.
     // This perfectly aligns with Go's `bytes.Compare` sorting in block_processor_core.go!
@@ -168,7 +199,7 @@ pub fn build_committee_with_eth_addresses(
     validators: Vec<crate::node::executor_client::proto::ValidatorInfo>,
     epoch: u64,
 ) -> Result<(Committee, Vec<Vec<u8>>)> {
-    let mut sorted_validators: Vec<_> = validators.into_iter().collect();
+    let mut sorted_validators: Vec<_> = maybe_filter_single_node(validators).into_iter().collect();
     // CRITICAL FIX: Sort by authority_key (BLS public key) for DETERMINISTIC ordering
     // The keys are already raw bytes from the updated protobuf.
     // This perfectly aligns with Go's `bytes.Compare` sorting in block_processor_core.go!

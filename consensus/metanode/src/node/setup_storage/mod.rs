@@ -767,7 +767,19 @@ impl ConsensusNode {
                 .map(|mut entries| entries.next().is_some())
                 .unwrap_or(false);
 
-        let epoch_base_exec_index = if (boundary_gei == 0 && current_epoch > 0)
+        let epoch_base_exec_index = if !dag_has_history
+            && committee.size() <= 1
+            && last_global_exec_index > 0
+        {
+            info!(
+                "🔧 [SINGLE-NODE] Cold DAG with existing Go state (last_gei={}). \
+                 Setting epoch_base_exec_index={} so next commit produces block #{}.",
+                last_global_exec_index,
+                last_global_exec_index,
+                last_global_exec_index + 1
+            );
+            last_global_exec_index
+        } else if (boundary_gei == 0 && current_epoch > 0)
             || (!dag_has_history && current_epoch > 0)
         {
             let force_peer_check = !dag_has_history && current_epoch > 0;

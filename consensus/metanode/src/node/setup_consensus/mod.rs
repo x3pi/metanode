@@ -49,7 +49,8 @@ impl ConsensusNode {
         // Recovery barrier activation logic
         {
             let go_has_state = storage.latest_block_number > 0 || storage.last_handled_commit_index.map_or(false, |c| c > 0);
-            if go_has_state {
+            let is_single_node = storage.committee.size() <= 1;
+            if go_has_state && !is_single_node {
                 coordination_hub.activate_recovery_barrier();
                 coordination_hub.set_schedule_recovery_pending(true);
                 
@@ -58,6 +59,12 @@ impl ConsensusNode {
                      Activating unified recovery barrier. \
                      ALL proposals blocked until GoSyncing → DagCatchingUp → ScheduleVerifying → Ready.",
                     storage.latest_block_number, storage.last_handled_commit_index, dag_has_history
+                );
+            } else if is_single_node {
+                info!(
+                    "ℹ️ [RECOVERY-BARRIER] Single-node committee (size={}). \
+                     Skipping recovery barrier & schedule_recovery_pending.",
+                    storage.committee.size()
                 );
             } else {
                 info!(

@@ -175,8 +175,12 @@ impl<C: NetworkClient> CommitSyncer<C> {
                     quorum,
                     next_phase_for_lag
                 );
-                PhaseTransitionDecision::Transition {
-                    to: next_phase_for_lag,
+                if input.is_single_validator && next_phase_for_lag == Healthy {
+                    PhaseTransitionDecision::TransitionAndClearStartup { to: Healthy }
+                } else {
+                    PhaseTransitionDecision::Transition {
+                        to: next_phase_for_lag,
+                    }
                 }
             }
 
