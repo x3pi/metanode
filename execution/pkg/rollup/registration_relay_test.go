@@ -1371,9 +1371,9 @@ func TestRegistrationRelay_HandOffKeepsRequestWhenBecomingLeader(t *testing.T) {
 	}
 }
 
-// TestRegistrationRelay_HandedOffAddressLeftInQueueIsNotSent: hand-off downgrades a provisional request to watch-only
-// while its address may still sit in r.queue. If this node leads again before the Parent has the record, draining
-// that stale queue item must not send a registration with an empty userSig.
+// TestRegistrationRelay_HandedOffAddressLeftInQueueIsNotSent: hand-off drains stale addresses from r.queue on
+// followers; and even if a stale watch-only address is still present in r.queue when this node leads again before
+// the Parent has the record, prepareRelay must not send a registration with an empty userSig.
 func TestRegistrationRelay_HandedOffAddressLeftInQueueIsNotSent(t *testing.T) {
 	h := newRelayHarness()
 	user, sig := h.userSig(t)
@@ -1390,15 +1390,454 @@ func TestRegistrationRelay_HandedOffAddressLeftInQueueIsNotSent(t *testing.T) {
 	require.True(t, h.relay.enqueueLocked(e))
 	h.relay.mu.Unlock()
 
-	h.relay.ProcessBatch() // follower: hands off, entry becomes watch-only, address stays in r.queue
+	h.relay.ProcessBatch() // follower: drains r.queue and hands off; entry becomes watch-only
 	h.relay.mu.Lock()
 	require.True(t, h.relay.entries[user].watchOnly)
 	h.relay.mu.Unlock()
-	require.Equal(t, 1, len(h.relay.queue), "precondition: stale address still queued")
+	require.Equal(t, 0, len(h.relay.queue), "follower ProcessBatch must drain stale addresses from r.queue")
 
+	// Also verify the defense-in-depth guard in prepareRelay if a stale watch-only address is somehow queued.
+	h.relay.queue <- user
 	isLeader.Store(true)
 	for i := 0; i < 5; i++ {
 		h.relay.ProcessBatch()
 	}
 	assert.Equal(t, 0, h.parent.sendCount(), "a watch-only entry must never be sent to the Parent Chain")
+}
+
+// TestRegistrationRelay_FollowerDoesNotLeakQueueBeyondCapacity reproduces the production bug where a Raft follower
+// receiving >1024 TCP RegisterAccount submissions permanently filled r.queue (defaultRelayQueueSize=1024) because
+// followers never consume r.queue, causing every subsequent Submit to fail with ErrRegistrationBusy even after all
+// previous accounts were handed off and confirmed.
+func TestRegistrationRelay_FollowerDoesNotLeakQueueBeyondCapacity(t *testing.T) {
+	h := newRelayHarness()
+	store := NewKVRelayStore(NewMemoryKVStore())
+	require.NoError(t, h.relay.SetStore(store))
+
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	var prov sync.Map
+	h.relay.SetProvisionalChecker(func(a common.Address) bool { _, ok := prov.Load(a); return ok })
+
+	var fwdMu sync.Mutex
+	forwarded := make(map[common.Address][]byte)
+	h.relay.SetLeaderForwarder(func(u common.Address, sig []byte) error {
+		fwdMu.Lock()
+		forwarded[u] = append([]byte(nil), sig...)
+		fwdMu.Unlock()
+		return nil
+	})
+
+	const total = defaultRelayQueueSize + 176 // 1200 > 1024
+	users := make([]common.Address, 0, total)
+	for i := 0; i < total; i++ {
+		user, sig := h.userSig(t)
+		users = append(users, user)
+
+		res, err := h.relay.Submit(user, sig)
+		require.NoErrorf(t, err, "follower Submit #%d must not fail with ErrRegistrationBusy", i)
+		require.Equal(t, RegStatusPending, res.Status)
+		assert.Equal(t, 0, len(h.relay.queue), "follower must never push into r.queue")
+
+		// Half of the accounts become provisional on-chain before hand-off (kept as watchOnly until confirmed).
+		if i%2 == 0 {
+			prov.Store(user, true)
+		}
+
+		// Periodically run ProcessBatch as the background loop does.
+		if (i+1)%relayBatchPerTick == 0 {
+			h.relay.ProcessBatch()
+		}
+	}
+
+	// Drain any remaining hand-offs.
+	for i := 0; i < 30; i++ {
+		h.relay.ProcessBatch()
+	}
+
+	fwdMu.Lock()
+	assert.Len(t, forwarded, total, "every request submitted on follower must be handed off to leader")
+	fwdMu.Unlock()
+	assert.Equal(t, 0, len(h.relay.queue), "r.queue on follower must remain empty")
+	assert.Equal(t, 0, h.parent.sendCount(), "follower must never send directly to Parent Chain")
+
+	// Simulate on-chain confirmation for all accounts: watchOnly entries and store records must be fully freed.
+	for _, u := range users {
+		h.flags.Store(u, true)
+		h.relay.markConfirmed(u)
+	}
+
+	h.relay.mu.Lock()
+	assert.Empty(t, h.relay.entries, "all confirmed entries must be removed from memory")
+	h.relay.mu.Unlock()
+
+	recs, err := store.ScanAll()
+	require.NoError(t, err)
+	assert.Empty(t, recs, "all confirmed records must be removed from store")
+	assert.Equal(t, 0, len(h.relay.queue))
+}
+
+// TestRegistrationRelay_FollowerAdoptsWatchWithoutLeakingQueue ensures adopting a watch-only provisional entry on a
+// follower does not enqueue into r.queue, and hands it off to the leader cleanly.
+func TestRegistrationRelay_FollowerAdoptsWatchWithoutLeakingQueue(t *testing.T) {
+	h := newRelayHarness()
+	h.relay.queue = make(chan common.Address, 2)
+
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	var prov sync.Map
+	h.relay.SetProvisionalChecker(func(a common.Address) bool { _, ok := prov.Load(a); return ok })
+
+	var fwdCount atomic.Int32
+	h.relay.SetLeaderForwarder(func(common.Address, []byte) error {
+		fwdCount.Add(1)
+		return nil
+	})
+
+	for i := 0; i < 10; i++ {
+		user, sig := h.userSig(t)
+		prov.Store(user, true)
+		h.relay.Watch(user, common.HexToHash("0x1234"))
+
+		res, err := h.relay.Submit(user, sig)
+		require.NoError(t, err)
+		assert.Equal(t, RegStatusProvisional, res.Status)
+		assert.Equal(t, 0, len(h.relay.queue), "adopting watch on follower must not enqueue into r.queue")
+
+		h.relay.ProcessBatch()
+	}
+	assert.Equal(t, int32(10), fwdCount.Load())
+	assert.Equal(t, 0, len(h.relay.queue))
+}
+
+// TestRegistrationRelay_LeaderStepDownDrainsStaleQueueAndRecoversOnReElection verifies that when a leader with a full
+// r.queue steps down to follower, ProcessBatch drains r.queue without losing owned requests, both when hand-off
+// succeeds and when hand-off fails and the node later regains leadership.
+func TestRegistrationRelay_LeaderStepDownDrainsStaleQueueAndRecoversOnReElection(t *testing.T) {
+	t.Run("handOffSucceeds", func(t *testing.T) {
+		h := newRelayHarness()
+		h.relay.queue = make(chan common.Address, 8)
+
+		var isLeader atomic.Bool
+		isLeader.Store(true)
+		h.relay.SetLeaderChecker(isLeader.Load)
+
+		var fwdMu sync.Mutex
+		forwarded := map[common.Address]bool{}
+		h.relay.SetLeaderForwarder(func(u common.Address, _ []byte) error {
+			fwdMu.Lock()
+			forwarded[u] = true
+			fwdMu.Unlock()
+			return nil
+		})
+
+		// Fill leader's queue completely (8/8).
+		for i := 0; i < 8; i++ {
+			u, sig := h.userSig(t)
+			_, err := h.relay.Submit(u, sig)
+			require.NoError(t, err)
+		}
+		require.Equal(t, 8, len(h.relay.queue))
+
+		// Step down before ProcessBatch runs.
+		isLeader.Store(false)
+		h.relay.ProcessBatch()
+
+		assert.Equal(t, 0, len(h.relay.queue), "stepping down to follower must drain r.queue")
+		fwdMu.Lock()
+		assert.Len(t, forwarded, 8)
+		fwdMu.Unlock()
+
+		// Follower must accept > queue capacity new submissions without ErrRegistrationBusy.
+		for i := 0; i < 16; i++ {
+			u, sig := h.userSig(t)
+			_, err := h.relay.Submit(u, sig)
+			require.NoError(t, err)
+			h.relay.ProcessBatch()
+		}
+		fwdMu.Lock()
+		assert.Len(t, forwarded, 24)
+		fwdMu.Unlock()
+		assert.Equal(t, 0, len(h.relay.queue))
+	})
+
+	t.Run("handOffFailsThenReElected", func(t *testing.T) {
+		h := newRelayHarness()
+		h.relay.queue = make(chan common.Address, 8)
+
+		var isLeader atomic.Bool
+		isLeader.Store(true)
+		h.relay.SetLeaderChecker(isLeader.Load)
+		h.relay.SetLeaderForwarder(func(common.Address, []byte) error {
+			return errors.New("leader unreachable")
+		})
+
+		submitted := make([]common.Address, 8)
+		for i := 0; i < 8; i++ {
+			u, sig := h.userSig(t)
+			submitted[i] = u
+			_, err := h.relay.Submit(u, sig)
+			require.NoError(t, err)
+		}
+		require.Equal(t, 8, len(h.relay.queue))
+
+		// Lose leadership while new leader is unreachable.
+		isLeader.Store(false)
+		h.relay.ProcessBatch()
+
+		assert.Equal(t, 0, len(h.relay.queue), "stale queue drained on follower")
+		h.relay.mu.Lock()
+		require.Len(t, h.relay.entries, 8, "owned entries must be preserved when hand-off fails")
+		for _, u := range submitted {
+			e := h.relay.entries[u]
+			require.NotNil(t, e)
+			assert.False(t, e.queued, "e.queued must be reset when queue is drained")
+		}
+		h.relay.mu.Unlock()
+
+		// Regain leadership: requeueStalled must re-enqueue and send all 8 to Parent Chain.
+		isLeader.Store(true)
+		for i := 0; i < 5 && h.parent.sendCount() < 8; i++ {
+			h.relay.ProcessBatch()
+		}
+		assert.Equal(t, 8, h.parent.sendCount(), "all 8 requests must be re-enqueued and sent after re-election")
+	})
+}
+
+// TestRegistrationRelay_FollowerSubmitThenBecomeLeaderSendsAll verifies that requests accepted while a node is a
+// follower (not pushed to r.queue) are re-enqueued by requeueStalled and sent if the node becomes leader before
+// handOffToLeader runs.
+func TestRegistrationRelay_FollowerSubmitThenBecomeLeaderSendsAll(t *testing.T) {
+	h := newRelayHarness()
+	h.relay.queue = make(chan common.Address, 8)
+
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	for i := 0; i < 6; i++ {
+		u, sig := h.userSig(t)
+		res, err := h.relay.Submit(u, sig)
+		require.NoError(t, err)
+		assert.Equal(t, RegStatusPending, res.Status)
+	}
+	require.Equal(t, 0, len(h.relay.queue))
+
+	// Leadership flips before ProcessBatch runs: a single tick must re-enqueue and send all 6 immediately.
+	isLeader.Store(true)
+	h.relay.ProcessBatch()
+
+	assert.Equal(t, 6, h.parent.sendCount(), "all 6 follower-accepted requests must be sent on the first leader tick")
+}
+
+// TestRegistrationRelay_ConfirmedEntryFreesQueueSlotImmediately verifies that when a queued account becomes confirmed
+// (via markConfirmed), its slot in r.queue is freed immediately while preserving FIFO order for remaining pending
+// accounts.
+func TestRegistrationRelay_ConfirmedEntryFreesQueueSlotImmediately(t *testing.T) {
+	h := newRelayHarness()
+	h.relay.queue = make(chan common.Address, 4)
+	store := NewKVRelayStore(NewMemoryKVStore())
+	require.NoError(t, h.relay.SetStore(store))
+
+	users := make([]common.Address, 4)
+	for i := 0; i < 4; i++ {
+		u, sig := h.userSig(t)
+		users[i] = u
+		_, err := h.relay.Submit(u, sig)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 4, len(h.relay.queue))
+
+	// Confirm users[0] and users[2] while all 4 are still sitting in r.queue.
+	h.flags.Store(users[0], true)
+	h.relay.markConfirmed(users[0])
+	h.flags.Store(users[2], true)
+	h.relay.markConfirmed(users[2])
+
+	assert.Equal(t, 2, len(h.relay.queue), "confirmed entries must free their r.queue slots immediately")
+
+	// Queue now has 2 free slots: submitting 2 new users must succeed without ErrRegistrationBusy.
+	newUsers := make([]common.Address, 2)
+	for i := 0; i < 2; i++ {
+		u, sig := h.userSig(t)
+		newUsers[i] = u
+		_, err := h.relay.Submit(u, sig)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 4, len(h.relay.queue))
+
+	// ProcessBatch must send the 2 remaining + 2 new in FIFO order, and never the 2 confirmed accounts.
+	h.relay.ProcessBatch()
+	require.Equal(t, 4, h.parent.sendCount())
+	h.parent.mu.Lock()
+	gotOrder := []common.Address{
+		h.parent.sends[0].user,
+		h.parent.sends[1].user,
+		h.parent.sends[2].user,
+		h.parent.sends[3].user,
+	}
+	h.parent.mu.Unlock()
+	expectedOrder := []common.Address{users[1], users[3], newUsers[0], newUsers[1]}
+	assert.Equal(t, expectedOrder, gotOrder, "FIFO order of remaining pending requests must be preserved")
+}
+
+// TestRegistrationRelay_EnqueueCompactsStaleQueueEntriesOnFull verifies that enqueueLocked compacts stale queue items
+// (deleted, watch-only, submitted, or terminal entries) when r.queue is full, while still returning ErrRegistrationBusy
+// when all queue slots hold genuinely active unsent owned requests.
+func TestRegistrationRelay_EnqueueCompactsStaleQueueEntriesOnFull(t *testing.T) {
+	h := newRelayHarness()
+	h.relay.queue = make(chan common.Address, 4)
+	store := NewKVRelayStore(NewMemoryKVStore())
+	require.NoError(t, h.relay.SetStore(store))
+
+	users := make([]common.Address, 4)
+	for i := 0; i < 4; i++ {
+		u, sig := h.userSig(t)
+		users[i] = u
+		_, err := h.relay.Submit(u, sig)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 4, len(h.relay.queue))
+
+	// Turn 3 of the 4 queued entries stale in different ways without popping r.queue directly:
+	// - users[0]: deleted from r.entries
+	// - users[1]: transitioned to watchOnly
+	// - users[2]: marked FAILED
+	// - users[3]: remains active PENDING
+	h.relay.mu.Lock()
+	delete(h.relay.entries, users[0])
+	h.relay.entries[users[1]].watchOnly = true
+	h.relay.entries[users[2]].status = RegStatusFailed
+	h.relay.mu.Unlock()
+
+	// Submitting 3 new users must compact out the 3 stale entries and succeed (total active = 4/4).
+	for i := 0; i < 3; i++ {
+		u, sig := h.userSig(t)
+		_, err := h.relay.Submit(u, sig)
+		require.NoErrorf(t, err, "new submission #%d should succeed after compacting stale entries", i)
+	}
+	assert.Equal(t, 4, len(h.relay.queue))
+
+	// A 5th active unsent request when all 4 slots are genuinely active must still return ErrRegistrationBusy
+	// and leave no orphan record in store.
+	overflowUser, overflowSig := h.userSig(t)
+	_, err := h.relay.Submit(overflowUser, overflowSig)
+	require.ErrorIs(t, err, ErrRegistrationBusy)
+
+	_, foundInStore, sErr := store.Get(overflowUser)
+	require.NoError(t, sErr)
+	assert.False(t, foundInStore, "rejected busy request must not leave an orphan in store")
+}
+
+// TestRegistrationRelay_ConcurrentFollowerSubmitsAndLeadershipFlips exercises concurrent Submit, ProcessBatch, Status,
+// and Raft leadership transitions under the race detector to guarantee no data races, no ErrRegistrationBusy due to
+// stale follower queue entries, and no lost registrations.
+func TestRegistrationRelay_ConcurrentFollowerSubmitsAndLeadershipFlips(t *testing.T) {
+	h := newRelayHarness()
+	h.relay.queue = make(chan common.Address, 32)
+	store := NewKVRelayStore(NewMemoryKVStore())
+	require.NoError(t, h.relay.SetStore(store))
+
+	var isLeader atomic.Bool
+	isLeader.Store(false)
+	h.relay.SetLeaderChecker(isLeader.Load)
+
+	var handledMu sync.Mutex
+	handled := make(map[common.Address]bool)
+	h.parent.onSend = func(user common.Address) {
+		handledMu.Lock()
+		handled[user] = true
+		handledMu.Unlock()
+		h.flags.Store(user, true)
+	}
+	h.relay.SetLeaderForwarder(func(u common.Address, _ []byte) error {
+		handledMu.Lock()
+		handled[u] = true
+		handledMu.Unlock()
+		h.flags.Store(u, true)
+		return nil
+	})
+
+	const numUsers = 160 // 5x queue size (32)
+	users := make([]common.Address, numUsers)
+	sigs := make([][]byte, numUsers)
+	for i := 0; i < numUsers; i++ {
+		users[i], sigs[i] = h.userSig(t)
+	}
+
+	stopCh := make(chan struct{})
+	var bgWg sync.WaitGroup
+
+	// Background ProcessBatch loop.
+	bgWg.Add(1)
+	go func() {
+		defer bgWg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				h.relay.ProcessBatch()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	// Background leadership flipper.
+	bgWg.Add(1)
+	go func() {
+		defer bgWg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				isLeader.Store(!isLeader.Load())
+				time.Sleep(3 * time.Millisecond)
+			}
+		}
+	}()
+
+	// Concurrent submitters + status readers.
+	var submitWg sync.WaitGroup
+	const workers = 4
+	for w := 0; w < workers; w++ {
+		submitWg.Add(1)
+		go func(workerID int) {
+			defer submitWg.Done()
+			for i := workerID; i < numUsers; i += workers {
+				for attempt := 0; attempt < 50; attempt++ {
+					_, err := h.relay.Submit(users[i], sigs[i])
+					if err == nil {
+						break
+					}
+					if errors.Is(err, ErrRegistrationBusy) {
+						time.Sleep(2 * time.Millisecond)
+						continue
+					}
+					t.Errorf("unexpected submit error for user %d: %v", i, err)
+					return
+				}
+				_ = h.relay.Status(users[i])
+			}
+		}(w)
+	}
+
+	submitWg.Wait()
+	close(stopCh)
+	bgWg.Wait()
+
+	// Settle remaining pending entries deterministically as leader.
+	isLeader.Store(true)
+	for i := 0; i < 40; i++ {
+		h.relay.ProcessBatch()
+	}
+
+	handledMu.Lock()
+	defer handledMu.Unlock()
+	assert.Len(t, handled, numUsers, "every submitted user must be either handed off to leader or sent to Parent Chain")
 }

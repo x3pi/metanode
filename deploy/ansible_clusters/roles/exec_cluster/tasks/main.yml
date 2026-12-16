@@ -151,10 +151,13 @@
       failed_when: false
 
 # ── Fast-Swap Binary Step (Host-level atomic swap) ───────────────────────────
+# Use ansible_play_hosts | select('in', ...) instead of `intersect` (which converts to an unordered set
+# in Python/Jinja2 and can pick the second co-located host, causing the first host in --rolling / serial: 1
+# to skip the swap and fail Gate G5).
 - name: Fast-swap Execution Node binary on host
   when:
     - deploy_action in ['deploy', 'restart', 'rollback']
-    - inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+    - inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
   block:
     - name: Swap new binary into place (deploy/restart)
       ansible.builtin.shell:
