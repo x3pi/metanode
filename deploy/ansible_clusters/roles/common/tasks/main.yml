@@ -15,14 +15,14 @@
     - "{{ bin_dir }}"
     - "{{ base_data_dir }}"
     - "{{ base_log_dir }}"
-  when: inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+  when: inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
 
 
 # ── Rollback Pre-flight: Verify .prev binaries exist BEFORE stopping any services ──
 - name: Verify .prev binaries exist for rollback on all cluster machines
   when:
     - deploy_action == 'rollback'
-    - inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+    - inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
   block:
     - name: Check parent_chain.prev exists on machines hosting Parent Chain
       ansible.builtin.stat:
@@ -55,7 +55,7 @@
 - name: Distribute binaries directly (setup/reset)
   when:
     - deploy_action in ['setup', 'reset']
-    - inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+    - inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
   block:
     - name: Copy binaries to bin_dir
       ansible.builtin.copy:
@@ -89,7 +89,7 @@
   when:
     - deploy_action in ['deploy', 'restart']
     - not (skip_build | default(false) | bool)
-    - inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+    - inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
   block:
     - name: Copy binaries to bin_dir/<name>.new
       ansible.builtin.copy:
@@ -121,7 +121,7 @@
 - name: Distribute base genesis template
   when:
     - deploy_action in ['setup', 'deploy', 'restart', 'reset']
-    - inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+    - inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../deploy/systemd/genesis.json.example"
     dest: "{{ install_dir }}/genesis_base.json"

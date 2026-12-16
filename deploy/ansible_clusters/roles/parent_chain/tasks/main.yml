@@ -139,10 +139,11 @@
       failed_when: false
 
 # ── Fast-Swap Binary Step (Host-level atomic swap) ───────────────────────────
+# Use ansible_play_hosts | select('in', ...) so the first host in play execution order always swaps first.
 - name: Fast-swap Parent Chain binary on host
   when:
     - deploy_action in ['deploy', 'restart', 'rollback']
-    - inventory_hostname == (groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)] | intersect(ansible_play_hosts) | first)
+    - inventory_hostname == (ansible_play_hosts | select('in', groups['machine_' ~ (ansible_host | replace('.', '_')) ~ '_' ~ (ansible_port | default(22) | string)]) | list | first)
   block:
     - name: Swap new binary into place (deploy/restart)
       ansible.builtin.shell:

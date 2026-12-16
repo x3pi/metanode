@@ -655,7 +655,8 @@ func (r *RegistrationRelay) Submit(user common.Address, userSig []byte) (Registr
 		return RegistrationResult{}, ErrInvalidRegistrationSig
 	}
 
-	res, err := r.submitLocked(user, userSig)
+	canSend := r.canSendToParent()
+	res, err := r.submitLocked(user, userSig, canSend)
 	if err != nil {
 		return RegistrationResult{}, err
 	}
@@ -666,7 +667,7 @@ func (r *RegistrationRelay) Submit(user common.Address, userSig []byte) (Registr
 	return res, nil
 }
 
-func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte) (RegistrationResult, error) {
+func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte, canSend bool) (RegistrationResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -674,7 +675,7 @@ func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte) (R
 		if e.watchOnly && e.status == RegStatusProvisional {
 			// Provisional on-chain, but this node only watches it: the request was accepted by a previous leader
 			// that never sent it to the Parent Chain. Take ownership so it gets sent from here.
-			return r.adoptWatchLocked(e, userSig)
+			return r.adoptWatchLocked(e, userSig, canSend)
 		}
 		switch e.status {
 		case RegStatusPending, RegStatusProvisional, RegStatusRejected, RegStatusConfirmed:
@@ -699,14 +700,21 @@ func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte) (R
 		return RegistrationResult{}, fmt.Errorf("failed to persist registration request: %w", err)
 	}
 
-	if !r.enqueueLocked(e) {
-		// Not accepted: drop the record again so a busy answer leaves no orphan behind.
-		if r.store != nil {
-			if err := r.store.Delete(user); err != nil {
-				log.Printf("RegistrationRelay: failed to drop busy request %s: %v", user.Hex(), err)
+	// Only leaders drain r.queue; followers hand requests off to the leader from r.entries in ProcessBatch (and if
+	// this node becomes leader before hand-off, requeueStalled enqueues it). Skipping r.queue on followers prevents
+	// stale addresses from filling the bounded queue permanently.
+	if canSend {
+		if !r.enqueueLocked(e) {
+			if r.compactQueueLocked() == 0 || !r.enqueueLocked(e) {
+				// Not accepted: drop the record again so a busy answer leaves no orphan behind.
+				if r.store != nil {
+					if err := r.store.Delete(user); err != nil {
+						log.Printf("RegistrationRelay: failed to drop busy request %s: %v", user.Hex(), err)
+					}
+				}
+				return RegistrationResult{}, ErrRegistrationBusy
 			}
 		}
-		return RegistrationResult{}, ErrRegistrationBusy
 	}
 	r.entries[user] = e
 	return r.resultLocked(e), nil
@@ -714,7 +722,7 @@ func (r *RegistrationRelay) submitLocked(user common.Address, userSig []byte) (R
 
 // adoptWatchLocked turns a watch-only provisional entry into an owned request carrying userSig and queues it for the
 // Parent Chain. Caller holds r.mu.
-func (r *RegistrationRelay) adoptWatchLocked(e *relayEntry, userSig []byte) (RegistrationResult, error) {
+func (r *RegistrationRelay) adoptWatchLocked(e *relayEntry, userSig []byte, canSend bool) (RegistrationResult, error) {
 	if owned, _ := r.countTrackedLocked(); owned >= r.maxTracked {
 		r.evictTerminalLocked()
 		if owned, _ = r.countTrackedLocked(); owned >= r.maxTracked {
@@ -734,7 +742,9 @@ func (r *RegistrationRelay) adoptWatchLocked(e *relayEntry, userSig []byte) (Reg
 		return RegistrationResult{}, fmt.Errorf("failed to persist registration request: %w", err)
 	}
 	// A full queue is fine: the request is owned and persisted now, requeueStalled picks it up on a later tick.
-	r.enqueueLocked(e)
+	if canSend {
+		r.enqueueLocked(e)
+	}
 	return r.resultLocked(e), nil
 }
 
@@ -925,6 +935,10 @@ func (r *RegistrationRelay) ProcessBatch() {
 	r.drainWatch()
 	canSend := r.canSendToParent()
 	if canSend {
+		// Re-enqueue any unsubmitted owned entries that are not yet on r.queue (e.g. accepted while this node was
+		// a follower and just promoted to leader) so they are relayed in this tick without an extra interval delay.
+		r.requeueStalled()
+
 		// 1. queued requests: only the ones present at the START of this tick, at most relayBatchPerTick. A request that
 		// fails is re-queued for the NEXT tick, so one tick is exactly one attempt (no hot retry loop).
 		n := len(r.queue)
@@ -970,6 +984,9 @@ func (r *RegistrationRelay) ProcessBatch() {
 	if canSend {
 		r.requeueStalled()
 	} else {
+		// Followers never consume r.queue; drain any addresses left over from prior leadership or transient races
+		// (clearing e.queued so requeueStalled re-enqueues them if this node leads again) before handing off.
+		r.drainQueue()
 		r.handOffToLeader()
 	}
 	r.flushAlerts(false)
@@ -1062,6 +1079,58 @@ func (r *RegistrationRelay) enqueueLocked(e *relayEntry) bool {
 	}
 }
 
+// compactQueueLocked removes stale addresses from r.queue (entries already confirmed/deleted, watch-only,
+// submitted, or terminal) while preserving FIFO order for active unsent owned requests. Caller holds r.mu.
+func (r *RegistrationRelay) compactQueueLocked() int {
+	n := len(r.queue)
+	if n == 0 {
+		return 0
+	}
+	removed := 0
+	kept := make([]common.Address, 0, n)
+	for i := 0; i < n; i++ {
+		select {
+		case u := <-r.queue:
+			e, ok := r.entries[u]
+			if !ok || e.watchOnly || e.submitted || (e.status != RegStatusPending && e.status != RegStatusProvisional) {
+				if ok {
+					e.queued = false
+				}
+				removed++
+				continue
+			}
+			kept = append(kept, u)
+		default:
+			i = n
+		}
+	}
+	for _, u := range kept {
+		select {
+		case r.queue <- u:
+		default:
+			if e, ok := r.entries[u]; ok {
+				e.queued = false
+			}
+		}
+	}
+	return removed
+}
+
+func (r *RegistrationRelay) drainQueue() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		select {
+		case u := <-r.queue:
+			if e, ok := r.entries[u]; ok {
+				e.queued = false
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (r *RegistrationRelay) enqueue(user common.Address) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1069,13 +1138,20 @@ func (r *RegistrationRelay) enqueue(user common.Address) bool {
 	return ok && r.enqueueLocked(e)
 }
 
-// evictTerminalLocked frees memory held by FAILED/REJECTED requests. Their records stay in the store, so Status()
-// still answers them (lazy load) and a FAILED user can resubmit. Caller holds r.mu.
+// evictTerminalLocked frees memory held by FAILED/REJECTED/CONFIRMED requests. Their records stay in the store
+// for FAILED/REJECTED so Status() still answers them (lazy load) and a FAILED user can resubmit. Caller holds r.mu.
 func (r *RegistrationRelay) evictTerminalLocked() {
+	needCompact := false
 	for u, e := range r.entries {
-		if e.status == RegStatusFailed || e.status == RegStatusRejected {
+		if e.status == RegStatusFailed || e.status == RegStatusRejected || e.status == RegStatusConfirmed {
+			if e.queued {
+				needCompact = true
+			}
 			delete(r.entries, u)
 		}
+	}
+	if needCompact {
+		r.compactQueueLocked()
 	}
 }
 
@@ -1477,7 +1553,11 @@ func (r *RegistrationRelay) markConfirmed(user common.Address) {
 	r.mu.Lock()
 	if e, ok := r.entries[user]; ok {
 		wasAlerted = e.alerted
+		wasQueued := e.queued
 		delete(r.entries, user)
+		if wasQueued {
+			r.compactQueueLocked()
+		}
 	}
 	if r.store != nil {
 		if err := r.store.Delete(user); err != nil {
@@ -1588,7 +1668,14 @@ func (r *RegistrationRelay) clusterTag() string {
 
 func (r *RegistrationRelay) deleteEntry(user common.Address) {
 	r.mu.Lock()
-	delete(r.entries, user)
+	wasQueued := false
+	if e, ok := r.entries[user]; ok {
+		wasQueued = e.queued
+		delete(r.entries, user)
+	}
+	if wasQueued {
+		r.compactQueueLocked()
+	}
 	if r.store != nil {
 		if err := r.store.Delete(user); err != nil {
 			log.Printf("RegistrationRelay: failed to drop entry %s: %v", user.Hex(), err)
