@@ -1,0 +1,48 @@
+===== pri_1b CHANGED
+main[heap] base=3bfe2000 size=189MB chunks=43687 inuse=159MB free=29MB trimmable=23MB walk_ok=True
+arena(ar=7aa87c000030) base=7aa87c000000 size=63MB chunks=27518 inuse=37MB free=26MB trimmable=21MB walk_ok=True
+TOTAL inuse=196MB free=56MB trimmable=45MB
+Top in-use chunk sizes by total bytes (chunk_size count total_MB):
+    16777232        6     96.0
+      131088      166     20.8
+     4194320        5     20.0
+        8208     2278     17.8
+       65552      173     10.8
+    10002448        1      9.5
+     2097168        1      2.0
+          48    37252      1.7
+     1600016        1      1.5
+     1048592        1      1.0
+       16400       56      0.9
+       82416        8      0.6
+      273072        2      0.5
+      133152        4      0.5
+       17440       30      0.5
+
+===== pri_1a CHANGED
+main[heap] base=1935e000 size=376MB chunks=43835 inuse=116MB free=260MB trimmable=244MB walk_ok=True
+arena(ar=751ec4000030) base=751d84000000 size=64MB chunks=283 inuse=48MB free=15MB trimmable=15MB walk_ok=True
+arena(ar=751ec4000030) base=751dd4000000 size=64MB chunks=1040 inuse=16MB free=47MB trimmable=46MB walk_ok=True
+arena(ar=751ec4000030) base=751ddc000000 size=45MB chunks=285 inuse=0MB free=45MB trimmable=45MB walk_ok=True
+arena(ar=751ec4000030) base=751de4000000 size=64MB chunks=7573 inuse=5MB free=58MB trimmable=53MB walk_ok=True
+arena(ar=751ec4000030) base=751dec000000 size=54MB chunks=1412 inuse=9MB free=44MB trimmable=43MB walk_ok=True
+arena(ar=751ec4000030) base=751df4000000 size=63MB chunks=18579 inuse=15MB free=48MB trimmable=38MB walk_ok=True
+arena(ar=751ec4000030) base=751ec4000000 size=64MB chunks=39535 inuse=36MB free=27MB trimmable=16MB walk_ok=True
+TOTAL inuse=246MB free=549MB trimmable=504MB
+Top in-use chunk sizes by total bytes (chunk_size count total_MB):
+    16777232        7    112.0
+     4194320        7     28.0
+      131088      172     21.5
+        8208     2713     21.2
+       65552      173     10.8
+    10002448        1      9.5
+     8388624        1      8.0
+       16400      165      2.6
+     2097168        1      2.0
+          48    38925      1.8
+     1600016        1      1.5
+     1048592        1      1.0
+       32784       28      0.9
+       34848       21      0.7
+       82416        8      0.6
+

@@ -1,0 +1,182 @@
+===== pri_1a CHANGED
+
+c000000000-c02f800000 Go-arena resident=525MB
+751d54000000-751d88000000 size=832MB resident=650MB
+   751d54000000 +64MB resident=44MB other
+   751d58000000 +64MB resident=64MB glibc-mmap-chunk(20480MB)
+   751d5c000000 +64MB resident=22MB other
+   751d60000000 +64MB resident=0MB other
+   751d64000000 +64MB resident=16MB other
+   751d68000000 +64MB resident=56MB other
+   751d6c000000 +64MB resident=64MB glibc-mmap-chunk(14469671940372MB)
+   751d70000000 +64MB resident=64MB other
+   751d74000000 +64MB resident=64MB other
+   751d78000000 +64MB resident=64MB other
+   751d7c000000 +64MB resident=64MB other
+   751d80000000 +64MB resident=64MB glibc-mmap-chunk(7976615373783MB)
+   751d84000000 +64MB resident=64MB glibc-heap(size=64MB)
+751d8ae00000-751dcae00000 size=1024MB resident=0MB
+   751d8ae00000 +64MB resident=0MB other
+   751d8ee00000 +64MB resident=0MB other
+   751d92e00000 +64MB resident=0MB other
+   751d96e00000 +64MB resident=0MB other
+   751d9ae00000 +64MB resident=0MB other
+   751d9ee00000 +64MB resident=0MB other
+   751da2e00000 +64MB resident=0MB other
+   751da6e00000 +64MB resident=0MB other
+   751daae00000 +64MB resident=0MB other
+   751daee00000 +64MB resident=0MB other
+   751db2e00000 +64MB resident=0MB other
+   751db6e00000 +64MB resident=0MB other
+   751dbae00000 +64MB resident=0MB other
+   751dbee00000 +64MB resident=0MB other
+   751dc2e00000 +64MB resident=0MB other
+   751dc6e00000 +64MB resident=0MB other
+751dd4000000-751dd8000000 size=64MB resident=64MB
+   751dd4000000 +64MB resident=64MB glibc-heap(size=64MB)
+751ddc000000-751ddfdb6000 size=61MB resident=45MB
+   751ddc000000 +61MB resident=45MB glibc-heap(size=45MB)
+751de4000000-751de8000000 size=64MB resident=64MB
+   751de4000000 +64MB resident=64MB glibc-heap(size=64MB)
+751dec000000-751def95f000 size=57MB resident=54MB
+   751dec000000 +57MB resident=54MB glibc-heap(size=54MB)
+751df4000000-751df7f79000 size=63MB resident=63MB
+   751df4000000 +63MB resident=63MB glibc-heap(size=63MB)
+751dfbe00000-751e0be00000 size=256MB resident=256MB
+   751dfbe00000 +64MB resident=64MB other
+   751dffe00000 +64MB resident=64MB glibc-mmap-chunk(7304952182439MB)
+   751e03e00000 +64MB resident=64MB glibc-mmap-chunk(16218791217439MB)
+   751e07e00000 +64MB resident=64MB other
+751e101f4000-751e141f8000 size=64MB resident=64MB
+   751e101f4000 +64MB resident=63MB glibc-mmap-chunk(16MB)
+   751e141f4000 +0MB resident=0MB other
+751e1dc00000-751e5dc00000 size=1024MB resident=0MB
+   751e1dc00000 +64MB resident=0MB other
+   751e21c00000 +64MB resident=0MB other
+   751e25c00000 +64MB resident=0MB other
+   751e29c00000 +64MB resident=0MB other
+   751e2dc00000 +64MB resident=0MB other
+   751e31c00000 +64MB resident=0MB other
+   751e35c00000 +64MB resident=0MB other
+   751e39c00000 +64MB resident=0MB other
+   751e3dc00000 +64MB resident=0MB other
+   751e41c00000 +64MB resident=0MB other
+   751e45c00000 +64MB resident=0MB other
+   751e49c00000 +64MB resident=0MB other
+   751e4dc00000 +64MB resident=0MB other
+   751e51c00000 +64MB resident=0MB other
+   751e55c00000 +64MB resident=0MB other
+   751e59c00000 +64MB resident=0MB other
+751e5ec00000-751e6ec00000 size=256MB resident=120MB
+   751e5ec00000 +64MB resident=20MB other
+   751e62c00000 +64MB resident=20MB other
+   751e66c00000 +64MB resident=28MB other
+   751e6ac00000 +64MB resident=52MB glibc-mmap-chunk(20480MB)
+751e70000000-751eb0000000 size=1024MB resident=0MB
+   751e70000000 +64MB resident=0MB other
+   751e74000000 +64MB resident=0MB other
+   751e78000000 +64MB resident=0MB other
+   751e7c000000 +64MB resident=0MB other
+   751e80000000 +64MB resident=0MB other
+   751e84000000 +64MB resident=0MB other
+   751e88000000 +64MB resident=0MB other
+   751e8c000000 +64MB resident=0MB other
+   751e90000000 +64MB resident=0MB other
+   751e94000000 +64MB resident=0MB other
+   751e98000000 +64MB resident=0MB other
+   751e9c000000 +64MB resident=0MB other
+   751ea0000000 +64MB resident=0MB other
+   751ea4000000 +64MB resident=0MB other
+   751ea8000000 +64MB resident=0MB other
+   751eac000000 +64MB resident=0MB other
+751eb1800000-751ec1800000 size=256MB resident=173MB
+   751eb1800000 +64MB resident=37MB other
+   751eb5800000 +64MB resident=36MB other
+   751eb9800000 +64MB resident=48MB other
+   751ebd800000 +64MB resident=52MB other
+751ec4000000-751ec8000000 size=64MB resident=64MB
+   751ec4000000 +64MB resident=64MB glibc-heap(size=64MB)
+751ec9800000-751ecc000000 size=40MB resident=0MB
+   751ec9800000 +40MB resident=0MB other
+TOTAL resident by kind (MB): {'other': 763, 'glibc-mmap-chunk': 435, 'glibc-heap': 418}
+
+===== pri_1b CHANGED
+c000000000-c024400000 Go-arena resident=363MB
+7aa6fc200000-7aa73c200000 size=1024MB resident=0MB
+   7aa6fc200000 +64MB resident=0MB other
+   7aa700200000 +64MB resident=0MB other
+   7aa704200000 +64MB resident=0MB other
+   7aa708200000 +64MB resident=0MB other
+   7aa70c200000 +64MB resident=0MB other
+   7aa710200000 +64MB resident=0MB other
+   7aa714200000 +64MB resident=0MB other
+   7aa718200000 +64MB resident=0MB other
+   7aa71c200000 +64MB resident=0MB other
+   7aa720200000 +64MB resident=0MB other
+   7aa724200000 +64MB resident=0MB other
+   7aa728200000 +64MB resident=0MB other
+   7aa72c200000 +64MB resident=0MB other
+   7aa730200000 +64MB resident=0MB other
+   7aa734200000 +64MB resident=0MB other
+   7aa738200000 +64MB resident=0MB other
+7aa76c1ff000-7aa77d200000 size=272MB resident=235MB
+   7aa76c1ff000 +64MB resident=50MB glibc-mmap-chunk(16MB)
+   7aa7701ff000 +64MB resident=48MB glibc-mmap-chunk(16664852239821MB)
+   7aa7741ff000 +64MB resident=64MB glibc-mmap-chunk(122241024MB)
+   7aa7781ff000 +64MB resident=56MB other
+   7aa77c1ff000 +16MB resident=16MB other
+7aa77efff000-7aa783e5d000 size=78MB resident=61MB
+   7aa77efff000 +64MB resident=51MB glibc-mmap-chunk(16MB)
+   7aa782fff000 +14MB resident=10MB other
+7aa784538000-7aa7865fa000 size=32MB resident=32MB
+   7aa784538000 +32MB resident=32MB other
+7aa78f000000-7aa7cf000000 size=1024MB resident=0MB
+   7aa78f000000 +64MB resident=0MB other
+   7aa793000000 +64MB resident=0MB other
+   7aa797000000 +64MB resident=0MB other
+   7aa79b000000 +64MB resident=0MB other
+   7aa79f000000 +64MB resident=0MB other
+   7aa7a3000000 +64MB resident=0MB other
+   7aa7a7000000 +64MB resident=0MB other
+   7aa7ab000000 +64MB resident=0MB other
+   7aa7af000000 +64MB resident=0MB other
+   7aa7b3000000 +64MB resident=0MB other
+   7aa7b7000000 +64MB resident=0MB other
+   7aa7bb000000 +64MB resident=0MB other
+   7aa7bf000000 +64MB resident=0MB other
+   7aa7c3000000 +64MB resident=0MB other
+   7aa7c7000000 +64MB resident=0MB other
+   7aa7cb000000 +64MB resident=0MB other
+7aa7d0000000-7aa7e0000000 size=256MB resident=204MB
+   7aa7d0000000 +64MB resident=24MB other
+   7aa7d4000000 +64MB resident=56MB other
+   7aa7d8000000 +64MB resident=60MB other
+   7aa7dc000000 +64MB resident=64MB other
+7aa7e1400000-7aa821400000 size=1024MB resident=0MB
+   7aa7e1400000 +64MB resident=0MB other
+   7aa7e5400000 +64MB resident=0MB other
+   7aa7e9400000 +64MB resident=0MB other
+   7aa7ed400000 +64MB resident=0MB other
+   7aa7f1400000 +64MB resident=0MB other
+   7aa7f5400000 +64MB resident=0MB other
+   7aa7f9400000 +64MB resident=0MB other
+   7aa7fd400000 +64MB resident=0MB other
+   7aa801400000 +64MB resident=0MB other
+   7aa805400000 +64MB resident=0MB other
+   7aa809400000 +64MB resident=0MB other
+   7aa80d400000 +64MB resident=0MB other
+   7aa811400000 +64MB resident=0MB other
+   7aa815400000 +64MB resident=0MB other
+   7aa819400000 +64MB resident=0MB other
+   7aa81d400000 +64MB resident=0MB other
+7aa822c00000-7aa832c00000 size=256MB resident=217MB
+   7aa822c00000 +64MB resident=33MB other
+   7aa826c00000 +64MB resident=56MB glibc-mmap-chunk(1638400MB)
+   7aa82ac00000 +64MB resident=64MB other
+   7aa82ec00000 +64MB resident=64MB other
+7aa835800000-7aa838000000 size=40MB resident=0MB
+   7aa835800000 +40MB resident=0MB other
+7aa87c000000-7aa87ffff000 size=63MB resident=63MB
+   7aa87c000000 +63MB resident=63MB glibc-heap(size=63MB)
+TOTAL resident by kind (MB): {'other': 479, 'glibc-mmap-chunk': 269, 'glibc-heap': 63}
+

@@ -1,0 +1,80 @@
+pri_1a | CHANGED | rc=0 >>
+2026-12-14T10:40:07+00:00
+VmHWM:	 2552096 kB
+VmRSS:	 2348400 kB
+RssAnon:	 2303708 kB
+Threads:	130
+Go threads by start day:
+     18 12-02
+     21 12-03
+     19 12-07
+     15 12-08
+thread names:
+     73 simple_chain
+     15 beatree-sync
+     12 nomt-commit
+      9 io-worker
+      6 bitbox-sync
+      3 nomt-fsyncer-ln
+      3 nomt-fsyncer-bb
+      1 iou-wrk-474609
+      1 iou-wrk-474608
+      1 iou-wrk-474607
+      1 iou-wrk-474568
+      1 iou-wrk-474567
+      1 iou-wrk-474566
+      1 iou-wrk-474552
+      1 iou-wrk-474551
+      1 iou-wrk-474550
+# Sys = 822440376
+# HeapAlloc = 438215312
+# HeapSys = 784089088
+# HeapIdle = 330481664
+# HeapInuse = 453607424
+# HeapReleased = 244146176
+rpc stats (last 5):
+[INFO][Dec 14 10:35:29]  [HTTP-RPC-STATS] window=60s calls=613 estimateGas=0 errors=1 slow(>200ms)=166 avg=117.2ms max=585.406ms active=0 cacheHit=316 cacheMiss=262 coalesced=39
+[INFO][Dec 14 10:36:29]  [HTTP-RPC-STATS] window=60s calls=643 estimateGas=0 errors=0 slow(>200ms)=95 avg=57.827ms max=436.021ms active=0 cacheHit=422 cacheMiss=198 coalesced=27
+[INFO][Dec 14 10:37:29]  [HTTP-RPC-STATS] window=60s calls=540 estimateGas=0 errors=0 slow(>200ms)=75 avg=59.793ms max=377.081ms active=1 cacheHit=333 cacheMiss=189 coalesced=21
+[INFO][Dec 14 10:38:29]  [HTTP-RPC-STATS] window=60s calls=234 estimateGas=0 errors=0 slow(>200ms)=125 avg=520.835ms max=3.792458s active=0 cacheHit=19 cacheMiss=162 coalesced=104
+[INFO][Dec 14 10:39:29]  [HTTP-RPC-STATS] window=60s calls=799 estimateGas=0 errors=4 slow(>200ms)=338 avg=425.581ms max=12.050982s active=0 cacheHit=93 cacheMiss=438 coalesced=530
+MVM-CALL-SLOW today: 28110
+pri_1b | CHANGED | rc=0 >>
+2026-12-14T10:40:07+00:00
+VmHWM:	 1594884 kB
+VmRSS:	 1418736 kB
+RssAnon:	 1350992 kB
+Threads:	76
+Go threads by start day:
+     16 12-02
+      3 12-05
+      1 12-12
+thread names:
+     20 simple_chain
+     15 beatree-sync
+     12 nomt-commit
+      9 io-worker
+      6 bitbox-sync
+      3 nomt-fsyncer-ln
+      3 nomt-fsyncer-bb
+      1 iou-wrk-462634
+      1 iou-wrk-462633
+      1 iou-wrk-462632
+      1 iou-wrk-462598
+      1 iou-wrk-462597
+      1 iou-wrk-462582
+      1 iou-wrk-462581
+      1 iou-wrk-462580
+# Sys = 628347288
+# HeapAlloc = 282943376
+# HeapSys = 605110272
+# HeapIdle = 298737664
+# HeapInuse = 306372608
+# HeapReleased = 224198656
+rpc stats (last 5):
+[INFO][Dec 14 10:06:22]  [HTTP-RPC-STATS] window=60s calls=5 estimateGas=2 errors=0 slow(>200ms)=0 avg=8.234ms max=13.087ms active=0 cacheHit=0 cacheMiss=5 coalesced=0
+[INFO][Dec 14 10:10:22]  [HTTP-RPC-STATS] window=60s calls=5 estimateGas=2 errors=0 slow(>200ms)=0 avg=10.272ms max=19.318ms active=0 cacheHit=0 cacheMiss=5 coalesced=0
+[INFO][Dec 14 10:11:22]  [HTTP-RPC-STATS] window=60s calls=2 estimateGas=0 errors=0 slow(>200ms)=0 avg=2.004ms max=3.877ms active=0 cacheHit=1 cacheMiss=1 coalesced=0
+[INFO][Dec 14 10:21:22]  [HTTP-RPC-STATS] window=60s calls=7 estimateGas=2 errors=0 slow(>200ms)=0 avg=6.829ms max=16.885ms active=0 cacheHit=1 cacheMiss=6 coalesced=0
+[INFO][Dec 14 10:31:22]  [HTTP-RPC-STATS] window=60s calls=2 estimateGas=0 errors=0 slow(>200ms)=0 avg=2.524ms max=4.9ms active=0 cacheHit=1 cacheMiss=1 coalesced=0
+MVM-CALL-SLOW today: 3603
