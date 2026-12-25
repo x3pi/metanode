@@ -1295,11 +1295,15 @@ fi
 # ─── WORKER 2: RESOURCE MONITOR (Kiểm tra RAM/Cgroup MemoryMax/CPU/Disk) ──────
 if [ "${1:-}" == "resources" ]; then
     echo "Starting resource monitor loop..."
-    declare -A alert_history
+    declare -A alert_history cpu_streak cpu_first_seen cpu_alerted
 
     RAM_LIMIT="${RAM_LIMIT:-90}"
     CGROUP_RAM_LIMIT="${CGROUP_RAM_LIMIT:-90}"
     CPU_LIMIT="${CPU_LIMIT:-97}"
+    # Consecutive samples over CPU_LIMIT needed before alerting (1 = alert on the first one; raise it to ignore spikes).
+    CPU_ALERT_CONSECUTIVE="${CPU_ALERT_CONSECUTIVE:-1}"
+    # Every sample over CPU_LIMIT, and the recovery after an alert, is written here.
+    CPU_DEBUG_LOG="${CPU_DEBUG_LOG:-$MONITOR_PID_DIR/cpu_debug.log}"
     DISK_LIMIT="${DISK_LIMIT:-95}"
     RESOURCE_CHECK_INTERVAL_SEC="${RESOURCE_CHECK_INTERVAL_SEC:-60}"
     RESOURCE_ALERT_COOLDOWN_SEC="${RESOURCE_ALERT_COOLDOWN_SEC:-1800}"
@@ -1309,6 +1313,7 @@ svc_unit="$1"
 fallback_limit="$2"
 node_key="$3"
 node_id="$4"
+cpu_limit="${5:-97}"
 
 read -r ram_total_mb ram_used_mb < <(free -m 2>/dev/null | awk '\''NR==2{print $2, $3}'\'')
 ram_pct=0
@@ -1319,7 +1324,10 @@ else
     ram_used_mb=0
 fi
 
-cpu_pct=$(top -bn1 2>/dev/null | awk -F"," '\''/Cpu\(s\)/{for(i=1;i<=NF;i++) if($i ~ /id/){gsub(/[^0-9.]/,"",$i); printf "%.0f", 100-$i; exit}}'\'')
+# The second iteration of top is a real 3s average; the first one is not. "cpu_line" is: total user system iowait steal.
+top_out=$(LC_ALL=C top -b -n2 -d3 -w 160 2>/dev/null)
+cpu_line=$(awk '\''/Cpu\(s\)/{sub(/^[^:]*:/,""); n=split($0,f,","); delete v; for(i=1;i<=n;i++){split(f[i],x," "); v[x[2]]=x[1]} r=sprintf("%.0f %.0f %.0f %.0f %.0f",100-v["id"],v["us"]+v["ni"],v["sy"]+v["hi"]+v["si"],v["wa"],v["st"])} END{print r}'\'' <<< "$top_out")
+cpu_pct=${cpu_line%% *}
 [[ "${cpu_pct:-}" =~ ^[0-9]+$ ]] || cpu_pct=0
 
 disk_pct=$(df -h / 2>/dev/null | awk '\''NR==2 {print $5}'\'' | tr -d '\''%'\'')
@@ -1440,7 +1448,28 @@ if [ -n "$svc_unit" ] && command -v systemctl >/dev/null 2>&1; then
 fi
 
 echo "${ram_pct} ${ram_used_mb} ${ram_total_mb} ${cpu_pct} ${disk_pct} ${cg_pct} ${cg_used_mb} ${cg_total_mb} ${cg_max_mb} ${cg_source} ${svc_unit:-none}"
+
+# Extra diagnostic lines, only when CPU is over the limit. Process names only: arguments may contain secrets.
+if [ "$cpu_pct" -ge "$cpu_limit" ]; then
+    top_rows() { awk -v n="$1" '\''/^ *PID /{h++; c=0; next} h==2 && NF>=12 && c<n {c++; printf "%s%s(%s) %s%%", (c>1?", ":""), $12, $1, $9}'\''; }
+    echo "BREAKDOWN ${cpu_line#* } $(nproc 2>/dev/null || echo 0)"
+    echo "PROCS $(top_rows 5 <<< "$top_out")"
+    if [[ "${main_pid:-}" =~ ^[0-9]+$ ]] && [ "$main_pid" -gt 0 ]; then
+        echo "THREADS $(LC_ALL=C top -H -b -n2 -d1 -w 160 -p "$main_pid" 2>/dev/null | top_rows 3)"
+    fi
+fi
 '
+
+    # Describes whether the chain itself is affected: block, block age, eth_chainId latency, goroutines.
+    chain_health_line() {
+        local url="${1%/}" health rpc_time goroutines
+        health=$(curl -s -m 5 "$url/health" 2>/dev/null | jq -r '"block \(.block), block cuối \(.last_block_age_ms)ms trước, status \(.status)"' 2>/dev/null || true)
+        rpc_time=$(curl -sf -m 5 -o /dev/null -w '%{time_total}' -H 'content-type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' "$url/" 2>/dev/null) \
+            && rpc_time="$(awk -v t="$rpc_time" 'BEGIN{printf "%.0f", t*1000}')ms" || rpc_time="KHÔNG PHẢN HỒI (5s)"
+        goroutines=$(curl -s -m 5 "$url/metrics" 2>/dev/null | awk '$1=="go_goroutines"{print $2}' || true)
+        echo "${health:-/health KHÔNG PHẢN HỒI}, chainId ${rpc_time}, goroutine ${goroutines:-?}"
+    }
 
     MONITOR_IP=$(detect_server_ip)
 
@@ -1477,9 +1506,9 @@ echo "${ram_pct} ${ram_used_mb} ${ram_total_mb} ${cpu_pct} ${disk_pct} ${cg_pct}
                 fallback_limit=$(echo "$RPC_CONFIG_DATA" | jq -r ".memory_limits[\"$node_key\"] // empty" 2>/dev/null || true)
 
                 if is_target_local "$ip" "$MONITOR_IP" "${SSH_CONN:-}"; then
-                    metrics=$(bash -s -- "$svc_unit" "$fallback_limit" "$node_key" "$node_id" <<< "$RESOURCE_PROBE_SCRIPT" 2>/dev/null || true)
+                    metrics=$(bash -s -- "$svc_unit" "$fallback_limit" "$node_key" "$node_id" "$CPU_LIMIT" <<< "$RESOURCE_PROBE_SCRIPT" 2>/dev/null || true)
                 else
-                    metrics=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "bash -s -- $(printf '%q %q %q %q' "$svc_unit" "$fallback_limit" "$node_key" "$node_id")" <<< "$RESOURCE_PROBE_SCRIPT" 2>/dev/null || true)
+                    metrics=$(ssh_remote -o ConnectTimeout=5 "$ssh_user@$ip" "bash -s -- $(printf '%q %q %q %q %q' "$svc_unit" "$fallback_limit" "$node_key" "$node_id" "$CPU_LIMIT")" <<< "$RESOURCE_PROBE_SCRIPT" 2>/dev/null || true)
                 fi
 
                 read -r ram_usage ram_used_mb ram_total_mb cpu_usage disk_usage cg_pct cg_used_mb cg_total_mb cg_max_mb cg_source resolved_svc <<< "$metrics"
@@ -1490,13 +1519,50 @@ echo "${ram_pct} ${ram_used_mb} ${ram_total_mb} ${cpu_pct} ${disk_pct} ${cg_pct}
                         cgroup_over=true
                     fi
 
-                    if [ "$cgroup_over" = "true" ] || [ "$ram_usage" -ge "$RAM_LIMIT" ] || [ "$cpu_usage" -ge "$CPU_LIMIT" ] || [ "$disk_usage" -ge "$DISK_LIMIT" ]; then
+                    cpu_over=false
+                    if [ "$cpu_usage" -ge "$CPU_LIMIT" ]; then
+                        cpu_streak[$node_key]=$(( ${cpu_streak[$node_key]:-0} + 1 ))
+                        [ "${cpu_streak[$node_key]}" -eq 1 ] && cpu_first_seen[$node_key]=$(date +%s)
+                        [ "${cpu_streak[$node_key]}" -ge "$CPU_ALERT_CONSECUTIVE" ] && cpu_over=true
+                        cpu_chain=$(chain_health_line "$node_url")
+                        {
+                            echo "[$(date '+%F %T %Z')] ${node_key} (${ip}) CPU ${cpu_usage}% streak=${cpu_streak[$node_key]}"
+                            sed -n '2,$s/^/  /p' <<< "$metrics"
+                            echo "  CHAIN ${cpu_chain}"
+                        } >> "$CPU_DEBUG_LOG"
+                        # Keep the file bounded.
+                        if [ "$(wc -l < "$CPU_DEBUG_LOG")" -gt 5000 ]; then
+                            tail -n 2500 "$CPU_DEBUG_LOG" > "$CPU_DEBUG_LOG.tmp" && mv "$CPU_DEBUG_LOG.tmp" "$CPU_DEBUG_LOG"
+                        fi
+                    else
+                        if [ "${cpu_alerted[$node_key]:-0}" = "1" ]; then
+                            echo "[$(date '+%F %T %Z')] ${node_key} (${ip}) RECOVERED CPU ${cpu_usage}%, over ${CPU_LIMIT}% for about $(( $(date +%s) - cpu_first_seen[$node_key] ))s" >> "$CPU_DEBUG_LOG"
+                        fi
+                        cpu_streak[$node_key]=0
+                        cpu_alerted[$node_key]=0
+                    fi
+
+                    if [ "$cgroup_over" = "true" ] || [ "$ram_usage" -ge "$RAM_LIMIT" ] || [ "$cpu_over" = "true" ] || [ "$disk_usage" -ge "$DISK_LIMIT" ]; then
                         current_time=$(date +%s)
                         last_alert=${alert_history[$node_key]:-0}
                         time_diff=$((current_time - last_alert))
 
-                        if [ "$time_diff" -ge "$RESOURCE_ALERT_COOLDOWN_SEC" ]; then
+                        # A new CPU overload is reported even while the cooldown of a RAM/disk alert is running.
+                        if [ "$time_diff" -ge "$RESOURCE_ALERT_COOLDOWN_SEC" ] || { [ "$cpu_over" = "true" ] && [ "${cpu_alerted[$node_key]:-0}" != "1" ]; }; then
                             alert_history[$node_key]=$current_time
+                            cpu_detail=""
+                            if [ "$cpu_over" = "true" ]; then
+                                cpu_alerted[$node_key]=1
+                                read -r cpu_us cpu_sy cpu_wa cpu_st cpu_cores <<< "$(sed -n 's/^BREAKDOWN //p' <<< "$metrics")"
+                                cpu_procs=$(sed -n 's/^PROCS //p' <<< "$metrics" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+                                cpu_threads=$(sed -n 's/^THREADS //p' <<< "$metrics" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+                                cpu_detail="
+   • <b>Liên tiếp:</b> ${cpu_streak[$node_key]} lần đo
+   • <b>Chi tiết CPU:</b> user ${cpu_us:-?}%, system ${cpu_sy:-?}%, iowait ${cpu_wa:-?}%, steal ${cpu_st:-?}% (${cpu_cores:-?} core)
+   • <b>Tiến trình (100% = 1 core):</b> ${cpu_procs:-không đọc được}
+   • <b>Luồng của node:</b> ${cpu_threads:-không đọc được}
+   • <b>Chain:</b> ${cpu_chain}"
+                            fi
                             node_ram_line=""
                             cache_note=""
                             if [ "${cg_total_mb:-0}" -gt 0 ]; then
@@ -1519,7 +1585,7 @@ echo "${ram_pct} ${ram_used_mb} ${ram_total_mb} ${cpu_pct} ${disk_pct} ${cg_pct}
 🎯 <b>MÁY BỊ QUÁ TẢI (Target Server):</b>
    • <b>IP:</b> <code>${ip}</code> (Node: <code>${node_key}</code>)${node_ram_line}
    • <b>RAM Máy chủ:</b> ${ram_usage}% (${ram_used_mb}MB / ${ram_total_mb}MB, ngưỡng: ${RAM_LIMIT}%)
-   • <b>CPU:</b> ${cpu_usage}% (ngưỡng: ${CPU_LIMIT}%)
+   • <b>CPU:</b> ${cpu_usage}% (ngưỡng: ${CPU_LIMIT}%)${cpu_detail}
    • <b>Ổ đĩa (Disk):</b> ${disk_usage}% (ngưỡng: ${DISK_LIMIT}%)
 
 📡 <b>MÁY PHÁT HIỆN & BÁO CÁO (Reporter Server):</b>
