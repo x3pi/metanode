@@ -1,7 +1,13 @@
 {
-  "debug": {{ 'true' if (metanode_env | default('production')) == 'devnet' else 'false' }},
-  "devnet_rpc": {{ 'true' if (metanode_env | default('production')) == 'devnet' else 'false' }},
-  "require_encrypted_keys": {{ 'false' if (metanode_env | default('production')) == 'devnet' else (require_encrypted_keys | default(true) | lower) }},
+  "debug": {{ (debug_mode | default((metanode_env | default('production')) == 'devnet')) | bool | lower }},
+  "devnet_rpc": {{ (devnet_rpc | default((metanode_env | default('production')) == 'devnet')) | bool | lower }},
+  "require_encrypted_keys": {{ (require_encrypted_keys | default((metanode_env | default('production')) != 'devnet')) | bool | lower }},
+{% if key_password_file is defined and (key_password_file | string | length) > 0 %}
+  "key_password_file": "{{ key_password_file }}",
+{% endif %}
+{% if securepassword is defined and (securepassword | string | length) > 0 %}
+  "securepassword": "{{ securepassword }}",
+{% endif %}
   "cluster_id": {{ cluster_id }},
   "master_password": "{{ master_password | default('devnet-test-password') }}",
   "app_pepper": "{{ app_pepper | default('devnet-test-pepper') }}",

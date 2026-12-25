@@ -489,11 +489,13 @@
             that:
               - bls_pubkey_tool_stat.stat.exists
               - bls_pubkey is defined and (bls_pubkey | length) > 0
+              - not (bls_pubkey | string).startswith('enc:v1:')
             fail_msg: >-
               {{ inventory_hostname }}: bls_priv is set but {{ local_bin_dir }}/bls_pubkey is missing or bls_pubkey is not
-              configured; refusing to deploy without verifying the validator BLS key.
+              configured (or is encrypted); refusing to deploy without verifying the validator BLS key.
 
         - name: Derive the min-pk BLS public key from bls_priv (secret via stdin, no_log)
+          when: not (bls_priv | string).startswith('enc:v1:')
           ansible.builtin.command:
             cmd: "{{ local_bin_dir }}/bls_pubkey -stdin -hex"
             stdin: "{{ bls_priv }}"
@@ -502,6 +504,7 @@
           no_log: true
 
         - name: Assert derived BLS pubkey matches configured bls_pubkey
+          when: not (bls_priv | string).startswith('enc:v1:')
           ansible.builtin.assert:
             that:
               - (derived_bls_pubkey_res.stdout | trim | lower) == (bls_pubkey | trim | lower)
@@ -681,6 +684,18 @@
       ansible.builtin.template:
         src: security.env.j2
         dest: "{{ node_data_dir }}/security.env"
+        owner: "{{ ansible_user | default('abc') }}"
+        group: "{{ ansible_user | default('abc') }}"
+        mode: '0600'
+      no_log: true
+
+    - name: Write keyvault password file when key_password_content is provided (0600)
+      when:
+        - key_password_file is defined and (key_password_file | string | length) > 0
+        - key_password_content is defined and (key_password_content | string | length) > 0
+      ansible.builtin.copy:
+        content: "{{ key_password_content }}"
+        dest: "{{ key_password_file }}"
         owner: "{{ ansible_user | default('abc') }}"
         group: "{{ ansible_user | default('abc') }}"
         mode: '0600'
