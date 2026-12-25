@@ -62,6 +62,13 @@
       environment:
         PATH: "/usr/local/go/bin:{{ ansible_env.PATH | default('/usr/local/bin:/usr/bin:/bin') }}"
 
+    - name: Build encrypt_secret tool (controller-side keyvault decryption for pre-flight; not distributed to nodes)
+      ansible.builtin.command:
+        cmd: "go build -o {{ local_bin_dir }}/encrypt_secret ."
+        chdir: "{{ playbook_dir }}/../../execution/cmd/tool/encrypt_secret"
+      environment:
+        PATH: "/usr/local/go/bin:{{ ansible_env.PATH | default('/usr/local/bin:/usr/bin:/bin') }}"
+
     - name: Set executable permissions on built binaries
       ansible.builtin.file:
         path: "{{ item }}"
@@ -70,6 +77,7 @@
         - "{{ local_bin_dir }}/parent_chain"
         - "{{ local_bin_dir }}/simple_chain"
         - "{{ local_bin_dir }}/bls_pubkey"
+        - "{{ local_bin_dir }}/encrypt_secret"
 
     - name: Compute checksum of parent_chain binary
       ansible.builtin.stat:
