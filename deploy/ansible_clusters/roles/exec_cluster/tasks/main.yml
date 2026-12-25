@@ -523,10 +523,23 @@
                 ((((meta_key_password | default('', true) | string) | regex_replace('[\r\n]+$', '')) | length) > 0) or
                 ((((key_password_content | default('', true) | string) | regex_replace('[\r\n]+$', '')) | length) > 0) or
                 (((local_key_password_file | default('', true) | string) | trim | length) > 0)
+              - >-
+                not (
+                  (
+                    (
+                      (meta_key_password | default('', true) | string)
+                      if (((meta_key_password | default('', true) | string) | regex_replace('[\r\n]+$', '') | length) > 0)
+                      else (key_password_content | default('', true) | string)
+                    ) | regex_replace('[\r\n]+$', '')
+                  ) is search('[\r\n]')
+                )
+              - not ((local_key_password_file | default('', true) | string | trim) is search('[\r\n]'))
+              - not ((bls_priv | string | trim) is search('[\r\n]'))
             fail_msg: >-
               {{ inventory_hostname }}: bls_priv is encrypted (enc:v1:), but
-              {{ local_bin_dir }}/encrypt_secret is missing or no controller decryption password was supplied
-              (set meta_key_password, key_password_content, or local_key_password_file via Ansible Vault).
+              {{ local_bin_dir }}/encrypt_secret is missing, no controller decryption password was supplied
+              (set meta_key_password, key_password_content, or local_key_password_file via Ansible Vault),
+              or the password/envelope contains embedded newline characters.
               Refusing to skip validator BLS key verification (set -e skip_encrypted_bls_preflight=true only to override).
 
         - name: Derive the min-pk BLS public key from bls_priv (secret via stdin, no_log)
@@ -538,17 +551,28 @@
           changed_when: false
           no_log: true
 
-        - name: Decrypt enc:v1 bls_priv and derive min-pk BLS public key (secret via stdin and env, no_log)
+        - name: Decrypt enc:v1 bls_priv and derive min-pk BLS public key (secret via stdin, no_log)
           when:
             - (bls_priv | string).startswith('enc:v1:')
             - not (skip_encrypted_bls_preflight | default(false) | bool)
           ansible.builtin.shell:
-            cmd: 'set -o pipefail && "{{ local_bin_dir }}/encrypt_secret" decrypt | "{{ local_bin_dir }}/bls_pubkey" -stdin -hex'
+            cmd: >-
+              set -o pipefail &&
+              { IFS= read -r META_KEY_PASSWORD || true; } &&
+              { IFS= read -r META_KEY_PASSWORD_FILE || true; } &&
+              export META_KEY_PASSWORD META_KEY_PASSWORD_FILE &&
+              "{{ local_bin_dir }}/encrypt_secret" decrypt | "{{ local_bin_dir }}/bls_pubkey" -stdin -hex
             executable: /bin/bash
-            stdin: "{{ bls_priv }}"
-          environment:
-            META_KEY_PASSWORD: "{{ ((meta_key_password | default('', true) | string) if ((meta_key_password | default('', true) | string | length) > 0) else (key_password_content | default('', true) | string)) | regex_replace('[\\r\\n]+$', '') }}"
-            META_KEY_PASSWORD_FILE: "{{ local_key_password_file | default('', true) | string | trim }}"
+            stdin: |-
+              {{
+                (
+                  (meta_key_password | default('', true) | string)
+                  if (((meta_key_password | default('', true) | string) | regex_replace('[\r\n]+$', '') | length) > 0)
+                  else (key_password_content | default('', true) | string)
+                ) | regex_replace('[\r\n]+$', '')
+              }}
+              {{ local_key_password_file | default('', true) | string | trim }}
+              {{ bls_priv | string | trim }}
           register: derived_enc_bls_pubkey_res
           changed_when: false
           no_log: true
